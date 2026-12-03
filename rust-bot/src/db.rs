@@ -250,4 +250,3 @@ mod tests {
         let _ = fs::remove_file(path.with_extension("sqlite3-shm"));
     }
 }
-

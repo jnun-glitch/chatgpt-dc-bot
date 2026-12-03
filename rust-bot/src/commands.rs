@@ -283,4 +283,3 @@ fn format_channel(channel: &YoutubeChannel) -> String {
 fn neutralize_mentions(value: &str) -> String {
     value.replace('@', "@\u{200b}").chars().take(500).collect()
 }
-
