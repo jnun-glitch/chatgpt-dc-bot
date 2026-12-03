@@ -1,0 +1,20 @@
+[package]
+name = "community-bot-rs"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+dotenvy = "0.15"
+futures-util = "0.3"
+poise = "0.7.1"
+reqwest = { version = "0.13.5", features = ["json", "stream"] }
+roxmltree = "0.21.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.8.6", default-features = false, features = ["derive", "runtime-tokio-rustls", "sqlite"] }
+tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2.5"

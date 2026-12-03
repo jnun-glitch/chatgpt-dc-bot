@@ -32,6 +32,28 @@ def test_normalize_youtube_trailing_slash():
     assert normalize_account("youtube", "https://www.youtube.com/@CreatorName/") == "CreatorName"
 
 
+@pytest.mark.parametrize("tab", ["videos", "streams", "shorts", "about"])
+def test_normalize_youtube_channel_tabs_keeps_the_channel_handle(tab):
+    url = f"https://www.youtube.com/@CreatorName/{tab}"
+    assert normalize_account("youtube", url) == "CreatorName"
+
+
+def test_normalize_youtube_channel_id_with_videos_tab():
+    assert normalize_account(
+        "youtube", "https://www.youtube.com/channel/UC1234567890123456789012/videos"
+    ) == "UC1234567890123456789012"
+
+
+@pytest.mark.parametrize("url", [
+    "https://youtu.be/video123",
+    "https://www.youtube.com/watch?v=video123",
+    "https://example.com/@CreatorName",
+])
+def test_normalize_youtube_rejects_video_or_non_youtube_urls(url):
+    with pytest.raises(ValueError):
+        normalize_account("youtube", url)
+
+
 def test_normalize_twitch_handle_and_url():
     assert normalize_account("twitch", "https://twitch.tv/TestStreamer/") == "teststreamer"
     assert normalize_account("twitch", "@TestStreamer") == "teststreamer"

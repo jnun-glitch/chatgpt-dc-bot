@@ -278,7 +278,12 @@ class AutomodCog(commands.Cog):
     @app_commands.describe(filter_name="Welcher Filter",enabled="Aktivieren oder deaktivieren")
     @app_commands.choices(filter_name=[app_commands.Choice(name=n,value=v) for n,v in [("🔗 Links","links"),("📨 Discord-Invites","invites"),("💬 Spam","spam"),("📢 Mass-Mentions","mentions"),("🔠 Caps","caps"),("🚫 Bad Words","badwords"),("🔁 Wiederholungen","duplicates"),("😀 Emoji-Spam","emoji"),("↩️ Newline-Spam","newlines"),("🚨 Raid-Schutz","raid")]])
     @app_commands.default_permissions(administrator=True)
-    async def config_toggle(self,interaction,filter_name,enabled):
+    async def config_toggle(
+        self,
+        interaction: discord.Interaction,
+        filter_name: app_commands.Choice[str],
+        enabled: bool,
+    ):
         if not interaction.user.guild_permissions.administrator: await interaction.response.send_message("Keine Berechtigung!",ephemeral=True); return
         current=self._get_config(interaction.guild_id).get(filter_name.value,{}); set_automod_config(interaction.guild_id,filter_name.value,enabled=enabled,limit_value=int(current.get("limit_value") or 0)); await interaction.response.send_message(f"✅ **{filter_name.name}** {'aktiviert' if enabled else 'deaktiviert'}.",ephemeral=True)
 
@@ -286,7 +291,12 @@ class AutomodCog(commands.Cog):
     @app_commands.describe(filter_name="Filter",limit="Grenzwert")
     @app_commands.choices(filter_name=[app_commands.Choice(name=n,value=v) for n,v in [("💬 Spam (Nachrichten/10s)","spam"),("📢 Mass-Mentions","mentions"),("🔠 Caps (%)","caps"),("🔁 Wiederholungen","duplicates"),("😀 Emoji-Spam","emoji"),("↩️ Newline-Spam","newlines"),("🚨 Raid-Beitritte/20s","raid")]])
     @app_commands.default_permissions(administrator=True)
-    async def config_limit(self,interaction,filter_name,limit):
+    async def config_limit(
+        self,
+        interaction: discord.Interaction,
+        filter_name: app_commands.Choice[str],
+        limit: int,
+    ):
         if not interaction.user.guild_permissions.administrator: await interaction.response.send_message("Keine Berechtigung!",ephemeral=True); return
         valid=50<=limit<=100 if filter_name.value=="caps" else 1<=limit<=100
         if not valid: await interaction.response.send_message("Ungültiger Grenzwert.",ephemeral=True); return
