@@ -5,17 +5,19 @@ import io
 import os
 import re
 import threading
+import time
 import wave
 from collections import defaultdict
 from datetime import datetime
-from pathlib import Path
 
 import discord
 from discord import app_commands
-from discord.ext import commands, voice_recv
+from discord.ext import commands, tasks, voice_recv
 
+from core.config import TRANSCRIPTS_DIR, TRANSCRIPT_RETENTION_DAYS
 from core.badwords import find_bad_word
 from core.channelnames import find_channel
+from core.logging import logger
 from core.permissions import can_manage_bot
 
 try:
@@ -27,8 +29,25 @@ CHUNK_SECONDS = max(3, int(os.environ.get("VOICE_TRANSCRIBE_CHUNK_SECONDS", "5")
 WHISPER_MODEL = os.environ.get("VOICE_WHISPER_MODEL", "base")
 WHISPER_DEVICE = os.environ.get("VOICE_WHISPER_DEVICE", "cpu")
 WHISPER_COMPUTE_TYPE = os.environ.get("VOICE_WHISPER_COMPUTE_TYPE", "int8")
-TRANSCRIPTS_DIR = Path(os.environ.get("TRANSCRIPTS_DIR", "transcripts"))
 VOICE_REVIEW_COOLDOWN = max(10, int(os.environ.get("VOICE_REVIEW_COOLDOWN", "30")))
+
+
+def _purge_expired_transcripts(now: float | None = None) -> int:
+    """Delete transcript files older than the configured retention period."""
+    cutoff = (time.time() if now is None else now) - TRANSCRIPT_RETENTION_DAYS * 86400
+    deleted = 0
+    if not TRANSCRIPTS_DIR.exists():
+        return deleted
+    for path in TRANSCRIPTS_DIR.rglob("*.txt"):
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            if path.stat().st_mtime < cutoff:
+                path.unlink()
+                deleted += 1
+        except OSError:
+            logger.warning("Transkript konnte nicht gemäß Aufbewahrungsfrist gelöscht werden: %s", path)
+    return deleted
 
 
 class TranscriptionSink(voice_recv.AudioSink):
@@ -69,6 +88,27 @@ class VoiceCog(commands.Cog):
         self._model = None
         self._model_lock = threading.Lock()
         self._review_last_alert = {}
+
+    async def cog_load(self):
+        if not self._purge_old_transcripts.is_running():
+            self._purge_old_transcripts.start()
+
+    def cog_unload(self):
+        self._purge_old_transcripts.cancel()
+
+    @tasks.loop(hours=24)
+    async def _purge_old_transcripts(self):
+        try:
+            deleted = await asyncio.to_thread(_purge_expired_transcripts)
+        except Exception:
+            logger.exception("Transkript-Aufräumen fehlgeschlagen")
+            return
+        if deleted:
+            logger.info("Aufbewahrungsfrist: %s alte Transkriptdatei(en) gelöscht.", deleted)
+
+    @_purge_old_transcripts.before_loop
+    async def _before_transcript_purge(self):
+        await self.bot.wait_until_ready()
 
     def _get_model(self):
         if WhisperModel is None:

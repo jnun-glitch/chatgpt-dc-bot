@@ -279,6 +279,8 @@ Die Transkription:
 
 Standardmäßig wird ein Whisper-Modell wie `base` verwendet und auf CPU mit `int8` ausgeführt.
 
+Transkripte können persönliche Gesprächsinhalte enthalten. Sie liegen standardmäßig in `data/transcripts`, werden täglich bereinigt und nach 30 Tagen gelöscht. Die Frist lässt sich mit `TRANSCRIPT_RETENTION_DAYS` auf 1 bis 3650 Tage setzen; `/voice clear` löscht Transkripte des aktuellen Servers sofort. Beschränke zusätzlich den Zugriff auf das Datenverzeichnis und den Text-Channel, in den Transkripte gesendet werden.
+
 ### 🛡️ Voice AutoMod Review
 
 Ein wichtiges Sicherheitsprinzip des Projekts:
@@ -299,16 +301,21 @@ Es gibt also **keinen automatischen Timeout/Ban aufgrund eines Voice-Transkripti
 
 # 🌐 Dashboard
 
-Das Projekt enthält ein Web-Dashboard-Cog und eine Web-App-Anbindung.
+Das Dashboard läuft standardmäßig nur auf `127.0.0.1:5682` und ist damit nur auf demselben Computer erreichbar. Es verwendet Discord OAuth2 mit dem Scope `identify`; anmelden darf sich ausschließlich die in `OWNER_ID` eingetragene Discord-Identität. Dashboard-Sitzungen sind signiert, laufen nach acht Stunden ab und verlangen für Änderungen einen CSRF-Token.
 
-Die Dashboard-Integration ist über die Konfiguration mit der Bot-Webapp verknüpft.
+Richte in einer Discord OAuth2-Anwendung folgende Redirect-URL exakt ein:
 
 ```env
-WEBAPP_URL=https://example.com
-BOT_SECRET=change-me
+DASHBOARD_CLIENT_ID=deine_oauth_client_id
+DASHBOARD_CLIENT_SECRET=dein_oauth_client_secret
+DASHBOARD_REDIRECT_URI=http://127.0.0.1:5682/oauth/callback
+DASHBOARD_SESSION_SECRET=ein_langes_zufaelliges_secret
+DASHBOARD_COOKIE_SECURE=false
 ```
 
-Das Dashboard kann als Grundlage für eine spätere zentrale Serververwaltung dienen, ohne dass alle Einstellungen ausschließlich über Discord geändert werden müssen.
+Ein Sitzungsschlüssel lässt sich mit `python -c "import secrets; print(secrets.token_urlsafe(48))"` erzeugen. Bewahre OAuth- und Sitzungsschlüssel nur in `_inner_bot/.env` auf und committe sie nicht. `DASHBOARD_COOKIE_SECURE=false` ist für die lokale HTTP-Adresse nötig. Bei einer HTTPS-Bereitstellung muss `DASHBOARD_COOKIE_SECURE=true` gesetzt und die Bereitstellung zusätzlich abgesichert werden; der Bot bindet standardmäßig weiterhin nur an Loopback.
+
+Der Discord-Befehl `/dashboard` zeigt den lokalen Link an. Der OAuth-Client und `OWNER_ID` müssen zum selben Discord-Konto gehören.
 
 ---
 
@@ -603,11 +610,18 @@ N8N_WEBHOOK_URL=http://localhost:5678/webhook/ticket-analyze
 OWNER_ID=0
 ADMIN_LOG_CHANNEL_ID=0
 
+DASHBOARD_CLIENT_ID=
+DASHBOARD_CLIENT_SECRET=
+DASHBOARD_REDIRECT_URI=http://127.0.0.1:5682/oauth/callback
+DASHBOARD_SESSION_SECRET=
+DASHBOARD_COOKIE_SECURE=false
+
 VOICE_TRANSCRIBE_CHUNK_SECONDS=5
 VOICE_WHISPER_MODEL=base
 VOICE_WHISPER_DEVICE=cpu
 VOICE_WHISPER_COMPUTE_TYPE=int8
 VOICE_REVIEW_COOLDOWN=30
+TRANSCRIPT_RETENTION_DAYS=30
 
 WARN_EXPIRY_DAYS=30
 WARN_POINTS=1
@@ -638,11 +652,19 @@ python bot.py
 | `N8N_WEBHOOK_URL` | Optionaler n8n-Webhook für Ticketanalyse |
 | `OWNER_ID` | Owner-/Bot-Administrations-ID |
 | `ADMIN_LOG_CHANNEL_ID` | zentraler Admin-/Log-Channel |
+| `DASHBOARD_CLIENT_ID` | Client-ID der Discord OAuth2-Anwendung für das lokale Dashboard |
+| `DASHBOARD_CLIENT_SECRET` | Secret der Discord OAuth2-Anwendung; geheim halten |
+| `DASHBOARD_REDIRECT_URI` | OAuth-Callback-URL, muss mit der Discord-Anwendung übereinstimmen |
+| `DASHBOARD_SESSION_SECRET` | Zufälliger Schlüssel zum Signieren der Dashboard-Sitzung |
+| `DASHBOARD_COOKIE_SECURE` | `true` für HTTPS; `false` für das lokale HTTP-Dashboard |
 | `VOICE_TRANSCRIBE_CHUNK_SECONDS` | Länge der Voice-Transkriptions-Chunks |
 | `VOICE_WHISPER_MODEL` | faster-whisper Modell |
 | `VOICE_WHISPER_DEVICE` | Rechengerät, z. B. `cpu` |
 | `VOICE_WHISPER_COMPUTE_TYPE` | Whisper Compute Type, z. B. `int8` |
 | `VOICE_REVIEW_COOLDOWN` | Cooldown für Voice-Review-Hinweise |
+| `TRANSCRIPTS_DIR` | Speicherort für Voice-Transkripte; Standard ist `data/transcripts` |
+| `TRANSCRIPT_RETENTION_DAYS` | Aufbewahrungsdauer für Texttranskripte in Tagen; Standard 30, zulässig 1–3650 |
+| `WEBSITE_STATUS_DOMAINS` | Kommagetrennte Hostnamen, die `!webstatus` prüfen darf |
 | `WARN_EXPIRY_DAYS` | Lebensdauer aktiver Warnungen in Tagen; `0` = nie |
 | `WARN_POINTS` | Punkte pro neuer Warnung |
 | `WARN_ESCALATION_THRESHOLD` | aktive Punkte bis zur automatischen Eskalation |

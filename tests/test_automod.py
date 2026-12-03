@@ -7,6 +7,7 @@ if str(BOT_DIR) not in sys.path:
     sys.path.insert(0, str(BOT_DIR))
 
 from cogs.automod import (
+    AutomodCog,
     _clean_duplicate_text,
     _emoji_count,
     _extract_urls,
@@ -108,3 +109,17 @@ def test_emoji_count_counts_supported_unicode_emoji():
 
 def test_emoji_count_ignores_plain_text():
     assert _emoji_count("hello world 123") == 0
+
+
+def test_automod_slash_command_options_register_with_discord_types():
+    toggle = {parameter.name: parameter.type.name for parameter in AutomodCog.config_toggle.parameters}
+    limit = {parameter.name: parameter.type.name for parameter in AutomodCog.config_limit.parameters}
+
+    assert toggle == {
+        "filter_name": "string",
+        "enabled": "boolean",
+    }
+    assert limit == {
+        "filter_name": "string",
+        "limit": "integer",
+    }

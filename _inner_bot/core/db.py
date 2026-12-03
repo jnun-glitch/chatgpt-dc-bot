@@ -10,29 +10,79 @@ from core.logging import logger
 import discord
 
 
+class _CachedCursor:
+    """Cursor proxy that rolls back a failed SQLite statement."""
+    __slots__ = ('_conn', '_cursor')
+
+    def __init__(self, conn, cursor):
+        self._conn = conn
+        self._cursor = cursor
+
+    def _run(self, method, *args, **kwargs):
+        try:
+            return method(*args, **kwargs)
+        except sqlite3.Error:
+            if self._conn.in_transaction:
+                self._conn.rollback()
+            raise
+
+    def execute(self, sql, params=()):
+        return self._run(self._cursor.execute, sql, params)
+
+    def executemany(self, sql, seq_of_params):
+        return self._run(self._cursor.executemany, sql, seq_of_params)
+
+    def executescript(self, sql):
+        return self._run(self._cursor.executescript, sql)
+
+    def __getattr__(self, name):
+        return getattr(self._cursor, name)
+
+
 class _CachedConn:
-    """Proxy um die gecachte SQLite-Connection: close() ist ein No-Op,
-    damit bestehende Aufrufer (conn.close()) die wiederverwendete
-    Verbindung nicht schließen. Alive-Check + Reconnect beim nächsten Zugriff."""
+    """Proxy for a thread-local SQLite connection.
+
+    Existing callers use ``close()`` to finish a unit of work. Keep the cached
+    connection open, but roll back any transaction the caller did not commit.
+    """
     __slots__ = ('_conn',)
 
     def __init__(self, conn):
         self._conn = conn
 
     def cursor(self):
-        return self._conn.cursor()
+        return _CachedCursor(self._conn, self._conn.cursor())
 
     def commit(self):
-        self._conn.commit()
+        try:
+            self._conn.commit()
+        except sqlite3.Error:
+            if self._conn.in_transaction:
+                self._conn.rollback()
+            raise
+
+    def rollback(self):
+        self._conn.rollback()
 
     def execute(self, sql, params=()):
-        return self._conn.execute(sql, params)
+        try:
+            return self._conn.execute(sql, params)
+        except sqlite3.Error:
+            if self._conn.in_transaction:
+                self._conn.rollback()
+            raise
 
     def executescript(self, sql):
-        return self._conn.executescript(sql)
+        try:
+            return self._conn.executescript(sql)
+        except sqlite3.Error:
+            if self._conn.in_transaction:
+                self._conn.rollback()
+            raise
 
     def close(self):
-        pass
+        if self._conn.in_transaction:
+            self._conn.rollback()
 
     @property
     def row_factory(self):
@@ -43,46 +93,48 @@ class _CachedConn:
         self._conn.row_factory = value
 
 
-_conn = None
-_conn_lock = threading.Lock()
+_db_local = threading.local()
+_SQLITE_TIMEOUT_SECONDS = 5
 
 
 def _open_raw():
-    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
+    conn = sqlite3.connect(str(DB_PATH), timeout=_SQLITE_TIMEOUT_SECONDS)
     conn.row_factory = sqlite3.Row
     return conn
 
 
 def get_db():
-    """Liefert die gecachte, thread-sichere Connection (statt einer neuen pro Aufruf)."""
-    global _conn
-    with _conn_lock:
-        try:
-            if _conn is None:
-                _conn = _open_raw()
-            else:
-                _conn.execute('SELECT 1')
-        except Exception:
-            _conn = _open_raw()
-        return _CachedConn(_conn)
+    """Liefert eine wiederverwendete SQLite-Verbindung pro Thread."""
+    conn = getattr(_db_local, 'connection', None)
+    try:
+        if conn is None:
+            conn = _open_raw()
+        else:
+            conn.execute('SELECT 1')
+    except sqlite3.Error:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        conn = _open_raw()
+    _db_local.connection = conn
+    return _CachedConn(conn)
 
 
 def _set_pragmas():
     """Performance-Optimierungen für SQLite."""
-    global _conn
-    with _conn_lock:
-        try:
-            if _conn is None:
-                _conn = _open_raw()
-            for pragma, value in (
-                ('journal_mode', 'WAL'),
-                ('synchronous', 'NORMAL'),
-                ('busy_timeout', 5000),
-                ('cache_size', -16000),
-            ):
-                _conn.execute(f'PRAGMA {pragma} = {value}')
-        except Exception as e:
-            logger.warning(f'PRAGMA Setup fehlgeschlagen: {e}')
+    conn = get_db()
+    try:
+        for pragma, value in (
+            ('journal_mode', 'WAL'),
+            ('synchronous', 'NORMAL'),
+            ('busy_timeout', _SQLITE_TIMEOUT_SECONDS * 1000),
+            ('cache_size', -16000),
+        ):
+            conn.execute(f'PRAGMA {pragma} = {value}')
+    except sqlite3.Error as e:
+        logger.warning(f'PRAGMA Setup fehlgeschlagen: {e}')
 
 
 def init_db():
@@ -512,54 +564,64 @@ def get_ticket_stats() -> dict:
 
 
 # ── Rate Limiting ─────────────────────────────────────────────────────────────
-def check_rate_limit(user_id: str) -> tuple:
+def check_rate_limit(user_id: str) -> tuple[bool, int]:
+    """Atomar prüft und reserviert genau einen Verifizierungsversuch."""
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute('SELECT * FROM rate_limits WHERE user_id = ?', (user_id,))
-    row = cursor.fetchone()
+    try:
+        cursor = conn.cursor()
+        cursor.execute('BEGIN IMMEDIATE')
+        cursor.execute('SELECT attempts, last_attempt FROM rate_limits WHERE user_id = ?', (user_id,))
+        row = cursor.fetchone()
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
 
-    if not row:
-        cursor.execute(
-            'INSERT INTO rate_limits (user_id, attempts, last_attempt) VALUES (?, 1, CURRENT_TIMESTAMP)',
-            (user_id,)
-        )
+        if row is not None:
+            last_attempt = datetime.fromisoformat(row['last_attempt'])
+            time_since = now - last_attempt
+            if time_since < timedelta(minutes=15) and row['attempts'] >= 5:
+                remaining = timedelta(minutes=15) - time_since
+                conn.rollback()
+                return True, max(1, int(remaining.total_seconds()))
+            if time_since < timedelta(minutes=15):
+                cursor.execute(
+                    'UPDATE rate_limits SET attempts = attempts + 1, last_attempt = CURRENT_TIMESTAMP WHERE user_id = ?',
+                    (user_id,),
+                )
+            else:
+                cursor.execute(
+                    'UPDATE rate_limits SET attempts = 1, last_attempt = CURRENT_TIMESTAMP WHERE user_id = ?',
+                    (user_id,),
+                )
+        else:
+            cursor.execute(
+                'INSERT INTO rate_limits (user_id, attempts, last_attempt) VALUES (?, 1, CURRENT_TIMESTAMP)',
+                (user_id,),
+            )
         conn.commit()
-        conn.close()
         return False, 0
-
-    attempts = row['attempts']
-    last_attempt = datetime.fromisoformat(row['last_attempt'])
-    # DB speichert CURRENT_TIMESTAMP in UTC -> Vergleich mit UTC, nicht mit Lokalzeit
-    time_since = datetime.now(timezone.utc).replace(tzinfo=None) - last_attempt
-
-    # Fenster abgelaufen: Zähler zurücksetzen, damit keine dauerhafte Sperre entsteht
-    if time_since >= timedelta(minutes=15):
-        cursor.execute('UPDATE rate_limits SET attempts = 0 WHERE user_id = ?', (user_id,))
-        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
         conn.close()
-        return False, 0
-
-    if attempts >= 5:
-        remaining = timedelta(minutes=15) - time_since
-        conn.close()
-        return True, int(remaining.total_seconds())
-
-    conn.close()
-    return False, 0
 
 
 def increment_rate_limit(user_id: str):
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute('''
-        INSERT INTO rate_limits (user_id, attempts, last_attempt)
-        VALUES (?, 1, CURRENT_TIMESTAMP)
-        ON CONFLICT(user_id) DO UPDATE SET
-        attempts = attempts + 1,
-        last_attempt = CURRENT_TIMESTAMP
-    ''', (user_id,))
-    conn.commit()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute('''
+            INSERT INTO rate_limits (user_id, attempts, last_attempt)
+            VALUES (?, 1, CURRENT_TIMESTAMP)
+            ON CONFLICT(user_id) DO UPDATE SET
+            attempts = attempts + 1,
+            last_attempt = CURRENT_TIMESTAMP
+        ''', (user_id,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def reset_rate_limit(user_id: str):
@@ -784,6 +846,7 @@ def get_guild_mode(guild_id) -> str:
 
 
 def set_guild_mode(guild_id, mode: str):
+    conn = None
     try:
         conn = get_db()
         cursor = conn.cursor()
@@ -796,8 +859,12 @@ def set_guild_mode(guild_id, mode: str):
         key = str(guild_id)
         _mode_cache[key] = mode
         _mode_cache_time[key] = _time.time()
+        conn.close()
         return True
     except Exception:
+        if conn is not None:
+            conn.rollback()
+            conn.close()
         return False
 
 
@@ -848,6 +915,7 @@ def set_guild_config(guild_id: int, key: str, value):
     bekannte guild_config-Spalte, wird die Spalte zusätzlich synchron gehalten."""
     if value is not None:
         value = str(value)
+    conn = None
     try:
         conn = get_db()
         cursor = conn.cursor()
@@ -870,6 +938,9 @@ def set_guild_config(guild_id: int, key: str, value):
         conn.close()
         return True
     except Exception:
+        if conn is not None:
+            conn.rollback()
+            conn.close()
         return False
 
 
