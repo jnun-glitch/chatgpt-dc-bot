@@ -7,6 +7,7 @@ Scratch-AI-Befehle und Aufrufe des nicht mehr verfügbaren Scratch-AI-Dienstes s
 ## Bereits verfügbar
 
 - `/ping` und `/help`
+- `/kick`, `/ban` und `/unban` mit serverseitiger und zur Laufzeit geprüfter Discord-Berechtigung
 - `/youtube` für öffentliche Kanalstatistiken
 - `/twitch` für den aktuellen Live-Status eines Kanals
 - `/notify youtube_add`, `/notify youtube_list`, `/notify youtube_remove` und `/notify youtube_test`
@@ -43,11 +44,11 @@ Für schnelle Command-Updates während der Entwicklung kannst du `DEV_GUILD_ID` 
 | `SOCIAL_POLL_INTERVAL_SECONDS` | Nein | `120` | YouTube-/Twitch-Poll-Intervall, 30–3600 Sekunden |
 | `DEV_GUILD_ID` | Nein | — | Testserver für schnelle Command-Registrierung |
 
-X-Alerts sind im Rust-Bot nicht enthalten. Scratch-AI-Befehle und Aufrufe des nicht mehr verfügbaren Dienstes bleiben ebenfalls ausgeschlossen.
+X-Alerts und sämtliche KI-Befehle sind im Rust-Bot nicht enthalten. Die Scratch-Datei-Analyse `/analyze` wird ebenfalls nicht übernommen.
 
 ## Portierungsstatus
 
-Der Rust-Bot ersetzt den Python-Bot noch nicht. Noch zu prüfen und zu portieren sind Moderation und AutoMod, Audit-Logs, Server-/Rollen-Setup, Tickets und Verifizierung, Community- und Level-Funktionen, YouTube-Status-/Abo-Tracking, Twitch EventSub und Abo-Tracking, Musik und Voice-Transkription, Backups, Dashboard, Minecraft-Status sowie Schematics und Resourcepacks. X und Scratch-AI sind ausdrücklich ausgeschlossen.
+Der Rust-Bot ersetzt den Python-Bot noch nicht. Weitere Moderationsfunktionen und AutoMod, Audit-Logs, Server-/Rollen-Setup, Tickets und Verifizierung, Community- und Level-Funktionen, YouTube-Abo-Tracking, Twitch EventSub und Abo-Tracking, Musik und Voice-Transkription, Backups, Dashboard, Minecraft-Status sowie Schematics und Resourcepacks fehlen noch. X und alle KI-Befehle sind ausdrücklich ausgeschlossen.
 
 ## Prüfungen
 

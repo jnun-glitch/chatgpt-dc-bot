@@ -1,6 +1,7 @@
 mod commands;
 mod config;
 mod db;
+mod moderation;
 mod twitch;
 mod youtube;
 
@@ -57,6 +58,9 @@ async fn main() -> Result<()> {
                 commands::youtube(),
                 commands::twitch(),
                 commands::notify(),
+                moderation::kick(),
+                moderation::ban(),
+                moderation::unban(),
             ],
             on_error: |error| {
                 Box::pin(async move {

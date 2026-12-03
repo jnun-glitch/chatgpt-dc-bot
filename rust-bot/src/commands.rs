@@ -18,6 +18,7 @@ pub async fn help(ctx: Context<'_>) -> Result<()> {
     ctx.say(
         "Rust-Bot – aktuell verfügbar:\n\
          `/ping` – Bot-Status prüfen\n\
+         `/kick`, `/ban`, `/unban` – Moderation mit Discord-Rechteprüfung\n\
          `/youtube` – YouTube-Kanalstatistiken abrufen\n\
          `/twitch` – Twitch-Live-Status abrufen\n\
          `/notify youtube_add` – Upload-Alert im aktuellen Kanal einrichten\n\
