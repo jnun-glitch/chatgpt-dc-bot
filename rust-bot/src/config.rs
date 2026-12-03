@@ -44,19 +44,19 @@ impl Config {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("data/bot.sqlite3"));
 
-        let poll_interval_seconds = match env::var("YOUTUBE_POLL_INTERVAL_SECONDS") {
+        let poll_interval_seconds = match env::var("SOCIAL_POLL_INTERVAL_SECONDS") {
             Ok(value) => {
                 let seconds: u64 = value
                     .parse()
-                    .context("YOUTUBE_POLL_INTERVAL_SECONDS must be an integer")?;
+                    .context("SOCIAL_POLL_INTERVAL_SECONDS must be an integer")?;
                 if !(30..=3600).contains(&seconds) {
-                    bail!("YOUTUBE_POLL_INTERVAL_SECONDS must be between 30 and 3600");
+                    bail!("SOCIAL_POLL_INTERVAL_SECONDS must be between 30 and 3600");
                 }
                 seconds
             }
             Err(env::VarError::NotPresent) => 120,
             Err(error) => {
-                return Err(error).context("Could not read YOUTUBE_POLL_INTERVAL_SECONDS");
+                return Err(error).context("Could not read SOCIAL_POLL_INTERVAL_SECONDS");
             }
         };
 

@@ -19,7 +19,7 @@ Für Upload-Alerts genügt eine YouTube-Kanal-ID mit `UC...`. Handles und Kanal-
 
 Twitch benötigt `TWITCH_CLIENT_ID` und `TWITCH_CLIENT_SECRET` aus einer Twitch-Entwickleranwendung. Beide Werte müssen gemeinsam gesetzt werden. Twitch-Alerts fragen denselben Stream pro Bot-Poll nur einmal ab. Ist ein Kanal beim Einrichten bereits live, wird dieser laufende Stream als Ausgangspunkt gespeichert und nicht sofort erneut gemeldet.
 
-Feeds werden standardmäßig alle 120 Sekunden abgefragt. Erlaubt sind 30 bis 3600 Sekunden. Die Antwortgröße wird vor dem Parsen begrenzt. Alert-Nachrichten erwähnen keine Rollen und nicht `@everyone`. Bitte nur einen Bot-Prozess pro Datenbank betreiben, damit nicht mehrere Poller doppelte Nachrichten senden.
+YouTube-Feeds und Twitch-Live-Status werden standardmäßig alle 120 Sekunden abgefragt. Erlaubt sind 30 bis 3600 Sekunden. Die Antwortgröße wird vor dem Parsen begrenzt. Alert-Nachrichten erwähnen keine Rollen und nicht `@everyone`. Bitte nur einen Bot-Prozess pro Datenbank betreiben, damit nicht mehrere Poller doppelte Nachrichten senden.
 
 Discord-Nachricht und SQLite-Cursor lassen sich nicht gemeinsam in einer Transaktion speichern. Sollte der Prozess direkt nach dem Senden und vor dem Speichern des neuen Cursors abstürzen, kann ein Alert beim nächsten Start doppelt erscheinen.
 
@@ -40,7 +40,7 @@ Für schnelle Command-Updates während der Entwicklung kannst du `DEV_GUILD_ID` 
 | `TWITCH_CLIENT_ID` | Optional, gemeinsam mit Secret | — | Twitch-Anwendung |
 | `TWITCH_CLIENT_SECRET` | Optional, gemeinsam mit Client-ID | — | Twitch-App-Secret |
 | `DATABASE_PATH` | Nein | `data/bot.sqlite3` | SQLite-Datei |
-| `YOUTUBE_POLL_INTERVAL_SECONDS` | Nein | `120` | Feed-Intervall, 30–3600 Sekunden |
+| `SOCIAL_POLL_INTERVAL_SECONDS` | Nein | `120` | YouTube-/Twitch-Poll-Intervall, 30–3600 Sekunden |
 | `DEV_GUILD_ID` | Nein | — | Testserver für schnelle Command-Registrierung |
 
 X-Alerts sind im Rust-Bot nicht enthalten. Scratch-AI-Befehle und Aufrufe des nicht mehr verfügbaren Dienstes bleiben ebenfalls ausgeschlossen.

@@ -64,7 +64,10 @@ pub async fn twitch(
             let user = ctx.data().twitch.user(&login).await;
             match user {
                 Ok(user) => {
-                    ctx.say(format!("`{}` ist gerade offline.", user.display_name))
+                    ctx.say(format!(
+                        "`{}` ist gerade offline.",
+                        neutralize_mentions(&user.display_name)
+                    ))
                         .await?;
                 }
                 Err(error) => {

@@ -193,7 +193,12 @@ pub fn normalize_login(input: &str) -> Result<String> {
             format!("https://{value}")
         };
         let url = Url::parse(&candidate).context("Invalid Twitch URL")?;
-        if !matches!(url.host_str(), Some("twitch.tv" | "www.twitch.tv")) {
+        if !matches!(url.scheme(), "http" | "https")
+            || !matches!(url.host_str(), Some("twitch.tv" | "www.twitch.tv"))
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.port().is_some()
+        {
             bail!("Use a twitch.tv channel URL");
         }
         let mut segments = url

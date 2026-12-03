@@ -76,6 +76,20 @@ pub async fn add_twitch_subscription(
     last_stream_id: Option<&str>,
 ) -> Result<bool> {
     let mut transaction = pool.begin().await?;
+    let already_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM twitch_notifications WHERE guild_id = ? AND twitch_login = ?
+         )",
+    )
+    .bind(guild_id)
+    .bind(twitch_login)
+    .fetch_one(&mut *transaction)
+    .await?;
+    if already_exists {
+        transaction.rollback().await?;
+        return Ok(false);
+    }
+
     let count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM twitch_notifications WHERE guild_id = ?")
             .bind(guild_id)
