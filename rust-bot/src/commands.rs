@@ -120,7 +120,8 @@ pub async fn youtube(
     )
 )]
 pub async fn notify(ctx: Context<'_>) -> Result<()> {
-    ctx.say("Wähle eine YouTube-Alert-Unterfunktion.").await?;
+    ctx.say("Wähle eine YouTube- oder Twitch-Alert-Unterfunktion.")
+        .await?;
     Ok(())
 }
 

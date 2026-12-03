@@ -28,7 +28,7 @@ Discord-Nachricht und SQLite-Cursor lassen sich nicht gemeinsam in einer Transak
 1. Installiere die aktuelle stabile Rust-Version über [rustup.rs](https://rustup.rs/).
 2. Erstelle für den neuen Bot eine **eigene Discord-Anwendung und einen eigenen Bot-Token**. Zwei gleichzeitig laufende Prozesse können nicht denselben Bot-Token verwenden; außerdem ersetzt die Rust-Version beim Start die Slash-Commands dieser Anwendung.
 3. Lade den Bot mit den Scopes `bot` und `applications.commands` ein. In Alert-Kanälen braucht er `View Channel`, `Send Messages` und `Embed Links`. Alert-Befehle stehen nur Personen mit „Server verwalten“ zur Verfügung.
-4. Kopiere `.env.example` nach `.env` und trage `DISCORD_TOKEN` ein. Ergänze bei Bedarf den YouTube-API-Key. `.env` darf nicht committet werden.
+4. Kopiere `.env.example` nach `.env` und trage `DISCORD_TOKEN` ein. Ergänze je nach Nutzung YouTube- und Twitch-Zugangsdaten. `.env` darf nicht committet werden.
 5. Starte den Bot aus diesem Verzeichnis mit `cargo run --release`.
 
 Für schnelle Command-Updates während der Entwicklung kannst du `DEV_GUILD_ID` setzen. Ohne diesen Wert werden Slash-Commands global registriert; Discord kann etwas Zeit brauchen, bis sie überall sichtbar sind. Der Bot verwendet keine privilegierten Gateway-Intents und liest keine Nachrichteninhalte.
@@ -37,6 +37,8 @@ Für schnelle Command-Updates während der Entwicklung kannst du `DEV_GUILD_ID` 
 |---|---:|---|---|
 | `DISCORD_TOKEN` | Ja | — | Discord-Bot-Token |
 | `YOUTUBE_API_KEY` | Für Handles und Statistiken | — | YouTube Data API v3 |
+| `TWITCH_CLIENT_ID` | Optional, gemeinsam mit Secret | — | Twitch-Anwendung |
+| `TWITCH_CLIENT_SECRET` | Optional, gemeinsam mit Client-ID | — | Twitch-App-Secret |
 | `DATABASE_PATH` | Nein | `data/bot.sqlite3` | SQLite-Datei |
 | `YOUTUBE_POLL_INTERVAL_SECONDS` | Nein | `120` | Feed-Intervall, 30–3600 Sekunden |
 | `DEV_GUILD_ID` | Nein | — | Testserver für schnelle Command-Registrierung |
@@ -49,4 +51,4 @@ Der Rust-Bot ersetzt den Python-Bot noch nicht. Noch zu prüfen und zu portieren
 
 ## Prüfungen
 
-Der Rust-GitHub-Workflow prüft Formatierung, Kompilierung und Unit-Tests. Die Tests decken YouTube-Eingaben, Atom-Feed-Verarbeitung, Alert-Cursor und SQLite-Alert-Verwaltung ab. Eine echte Discord-Verbindung und Live-Abfragen bei YouTube benötigen Zugangsdaten und einen Testserver.
+Der Rust-GitHub-Workflow prüft Formatierung, Kompilierung und Unit-Tests. Die Tests decken YouTube- und Twitch-Eingaben, Atom-Feed-Verarbeitung, Live-Stream-Deduplizierung und guild-scoped SQLite-Alert-Verwaltung ab. Eine echte Discord-Verbindung und Live-Abfragen bei YouTube oder Twitch benötigen Zugangsdaten und einen Testserver.
