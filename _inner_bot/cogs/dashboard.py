@@ -1,48 +1,39 @@
 """Dashboard-Webinterface für den Bot-Owner – komplett überarbeitet."""
 import asyncio
+import hmac
 import json
-import os
+import re
 import secrets
 import threading
 import time as _time
 from collections import deque
-from datetime import datetime, timezone
-from pathlib import Path
+from datetime import datetime, timedelta, timezone
+from pathlib import Path, PureWindowsPath
 from queue import Queue
+from urllib.parse import urlencode
+from urllib.request import Request as URLRequest, urlopen
 
 import discord
 from discord import app_commands
 from discord.ext import commands
-from flask import Flask, request, render_template, Blueprint, jsonify, Response
+from flask import Flask, request, render_template, Blueprint, jsonify, Response, redirect, session, url_for
 
-from core.config import OWNER_ID, BOT_DIR
+from core.config import (
+    OWNER_ID,
+    BOT_DIR,
+    DASHBOARD_CLIENT_ID,
+    DASHBOARD_CLIENT_SECRET,
+    DASHBOARD_REDIRECT_URI,
+    DASHBOARD_SESSION_SECRET,
+    DASHBOARD_COOKIE_SECURE,
+)
 from core.logging import logger
 from core.db import get_db, get_command_usage, get_guild_config, set_guild_config, list_schematics
 
-DATA_DIR = BOT_DIR.parent / 'data'
-TOKEN_FILE = DATA_DIR / 'dashboard_token.txt'
-
-
-def _load_dashboard_token() -> str:
-    """Lädt das Dashboard-Token aus Env oder Token-Datei (erstellt es sonst)."""
-    token = os.environ.get('DASHBOARD_TOKEN', '')
-    if token:
-        return token
-    try:
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        if TOKEN_FILE.exists():
-            token = TOKEN_FILE.read_text(encoding='utf-8').strip()
-            if token:
-                return token
-        token = secrets.token_urlsafe(32)
-        TOKEN_FILE.write_text(token, encoding='utf-8')
-        return token
-    except Exception as e:
-        logger.warning(f'Dashboard-Token laden fehlgeschlagen: {e}')
-        return token
-
-
-_DASHBOARD_TOKEN = _load_dashboard_token()
+_DISCORD_AUTHORIZE_URL = 'https://discord.com/oauth2/authorize'
+_DISCORD_TOKEN_URL = 'https://discord.com/api/v10/oauth2/token'
+_DISCORD_CURRENT_USER_URL = 'https://discord.com/api/v10/users/@me'
+_CSRF_SAFE_METHODS = {'GET', 'HEAD', 'OPTIONS'}
 
 
 def _h(value) -> str:
@@ -115,46 +106,94 @@ def _store_message(message):
 
 # ── Auto-Mute Loop ────────────────────────────────────────────────────────────
 _auto_mutes: dict = {}
+_auto_mutes_lock = threading.Lock()
 
 
 def _start_auto_mute(user_id: int, guild_id: int, user_name: str):
-    if user_id in _auto_mutes and _auto_mutes[user_id].get('active'):
-        return False
-    # Check mute_immune.txt whitelist
+    bot = _get_bot()
+    if bot is None or bot.loop.is_closed():
+        raise RuntimeError('Bot ist nicht verbunden.')
+    run_id = secrets.token_urlsafe(16)
+    state_key = (guild_id, user_id)
+    with _auto_mutes_lock:
+        current = _auto_mutes.get(state_key)
+        if current and current.get('active'):
+            return None
+        _auto_mutes[state_key] = {
+            'active': True,
+            'guild_id': guild_id,
+            'user_id': user_id,
+            'user_name': user_name,
+            'run_id': run_id,
+        }
+    coroutine = _auto_mute_loop(user_id, guild_id, run_id, initial_delay=True)
     try:
-        from core.muteimmune import is_mute_immune
-        if is_mute_immune(user_id):
-            return False  # User ist geschützt
-    except Exception as e:
-        logger.error(f'Fehler beim mute_immune-Check: {e}')
-    _auto_mutes[user_id] = {'active': True, 'guild_id': guild_id, 'user_name': user_name}
-    if _bot:
-        asyncio.run_coroutine_threadsafe(_auto_mute_loop(user_id, guild_id), _bot.loop)
-    return True
+        asyncio.run_coroutine_threadsafe(coroutine, bot.loop)
+    except Exception:
+        coroutine.close()
+        _stop_auto_mute(user_id, guild_id, run_id=run_id)
+        raise
+    return run_id
 
 
-def _stop_auto_mute(user_id: int):
-    if user_id in _auto_mutes:
-        _auto_mutes[user_id]['active'] = False
+def _auto_mute_state(user_id: int, guild_id: int):
+    with _auto_mutes_lock:
+        state = _auto_mutes.get((guild_id, user_id))
+        return dict(state) if state else None
+
+
+def _auto_mute_is_active(user_id: int, guild_id: int, run_id: str) -> bool:
+    with _auto_mutes_lock:
+        state = _auto_mutes.get((guild_id, user_id))
+        return bool(
+            state
+            and state.get('active')
+            and state.get('run_id') == run_id
+        )
+
+
+def _stop_auto_mute(user_id: int, guild_id: int, *, run_id: str | None = None):
+    with _auto_mutes_lock:
+        state = _auto_mutes.get((guild_id, user_id))
+        if not state:
+            return False
+        if run_id is not None and state.get('run_id') != run_id:
+            return False
+        if not state.get('active'):
+            return False
+        state['active'] = False
         return True
-    return False
 
 
-async def _auto_mute_loop(user_id: int, guild_id: int):
+async def _auto_mute_loop(user_id: int, guild_id: int, run_id: str, *, initial_delay: bool = False):
     """Hält den Timeout eines Users kontinuierlich (Refresh alle 30 s statt 100 ms)."""
-    while _auto_mutes.get(user_id, {}).get('active'):
+    while _auto_mute_is_active(user_id, guild_id, run_id):
+        if initial_delay:
+            await asyncio.sleep(30)
+            initial_delay = False
+            if not _auto_mute_is_active(user_id, guild_id, run_id):
+                break
         try:
-            # Check mute_immune.txt whitelist each iteration
             from core.muteimmune import is_mute_immune
             if is_mute_immune(user_id):
-                _auto_mutes[user_id]['active'] = False
+                _stop_auto_mute(user_id, guild_id, run_id=run_id)
                 break
-
-            guild = _bot.get_guild(guild_id)
+        except Exception as e:
+            logger.error(f'Auto-Mute-Whitelist-Check fehlgeschlagen: {e}')
+            _stop_auto_mute(user_id, guild_id, run_id=run_id)
+            break
+        try:
+            bot = _get_bot()
+            if bot is None:
+                _stop_auto_mute(user_id, guild_id, run_id=run_id)
+                break
+            guild = bot.get_guild(guild_id)
             if not guild:
+                _stop_auto_mute(user_id, guild_id, run_id=run_id)
                 break
             member = guild.get_member(user_id)
             if not member:
+                _stop_auto_mute(user_id, guild_id, run_id=run_id)
                 break
             import datetime as _dt
             until = _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(hours=24)
@@ -166,13 +205,13 @@ async def _auto_mute_loop(user_id: int, guild_id: int):
             })
         except discord.Forbidden:
             logger.error(f'Auto-Mute: Keine Berechtigung für User {user_id}')
-            _auto_mutes[user_id]['active'] = False
+            _stop_auto_mute(user_id, guild_id, run_id=run_id)
             break
         except Exception as e:
             logger.error(f'Auto-Mute Loop Fehler (User {user_id}): {e}')
         await asyncio.sleep(30)
 
-# ── Token ──────────────────────────────────────────────────────────────────────
+# ── Runtime State ─────────────────────────────────────────────────────────────
 
 
 # ── CSS ────────────────────────────────────────────────────────────────────────
@@ -284,10 +323,33 @@ NAV = """
   <a href="/config" class="{c8}">⚙️ Config</a>
   <a href="/enforce" class="{c11}">🛡️ Enforce</a>
   <a href="/audit" class="{c12}">📋 Audit</a>
+  <form method="post" action="/logout"><button type="submit">Abmelden</button></form>
 </div>"""
 
-def _layout(title, token, body, active=''):
-    nav = NAV.format(t=token,
+def _layout(title, _token, body, active=''):
+    csrf_token = session.get('csrf_token', '')
+    if csrf_token:
+        csrf_field = f'<input type="hidden" name="_csrf_token" value="{csrf_token}">'
+        body = re.sub(
+            r'(<form\b[^>]*>)',
+            lambda match: match.group(1) + csrf_field,
+            body,
+            flags=re.IGNORECASE,
+        )
+        csrf_script = (
+            '<script>(()=>{const token=' + json.dumps(csrf_token) + ';'
+            'const originalFetch=window.fetch.bind(window);'
+            'window.fetch=(input,init)=>{init=init||{};'
+            'const method=String(init.method||(input instanceof Request?input.method:"GET")).toUpperCase();'
+            'if(!["GET","HEAD","OPTIONS"].includes(method)){'
+            'const headers=new Headers(init.headers||(input instanceof Request?input.headers:undefined));'
+            'headers.set("X-CSRF-Token",token);init=Object.assign({},init,{headers});}'
+            'return originalFetch(input,init);};})();</script>'
+        )
+    else:
+        csrf_script = ''
+
+    nav = NAV.format(
         c1='active' if active=='home' else '',
         c2='active' if active=='guilds' else '',
         c3='active' if active=='members' else '',
@@ -304,7 +366,7 @@ def _layout(title, token, body, active=''):
         c14='active' if active=='manage-roles' else '',
         c15='active' if active=='editor' else '',
     )
-    return f"""<!DOCTYPE html><html lang="de"><head><meta charset="utf-8">
+    page = f"""<!DOCTYPE html><html lang="de"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{title} – ScratchAI Dashboard</title><style>{CSS}</style></head>
 <body><div class="container">
@@ -314,25 +376,145 @@ def _layout(title, token, body, active=''):
 <p style="color:var(--text3);font-size:0.75rem;margin-top:32px;text-align:center;">
 Generiert um {datetime.now().strftime('%H:%M:%S')}</p>
 </div></body></html>"""
+    return page.replace('</head>', csrf_script + '</head>')
 
 # ── Auth ───────────────────────────────────────────────────────────────────────
 
+def _dashboard_auth_configured() -> bool:
+    return bool(
+        OWNER_ID
+        and DASHBOARD_CLIENT_ID
+        and DASHBOARD_CLIENT_SECRET
+        and DASHBOARD_REDIRECT_URI
+        and len(DASHBOARD_SESSION_SECRET) >= 32
+    )
+
+
+def _discord_oauth_request(url: str, *, form: dict | None = None, access_token: str | None = None) -> dict:
+    headers = {'Accept': 'application/json', 'User-Agent': 'ScratchAI-Dashboard'}
+    payload = None
+    if form is not None:
+        headers['Content-Type'] = 'application/x-www-form-urlencoded'
+        payload = urlencode(form).encode('utf-8')
+    if access_token:
+        headers['Authorization'] = f'Bearer {access_token}'
+    oauth_request = URLRequest(url, data=payload, headers=headers)
+    with urlopen(oauth_request, timeout=8) as response:
+        raw = response.read(65537)
+    if len(raw) > 65536:
+        raise ValueError('Discord OAuth response was too large')
+    result = json.loads(raw)
+    if not isinstance(result, dict):
+        raise ValueError('Discord OAuth response was not an object')
+    return result
+
+
 @dashboard_bp.before_request
 def _auth():
-    if request.remote_addr not in ('127.0.0.1', '::1'):
-        return '<!DOCTYPE html><html><body style="background:#0b0e14;color:#d4dae6;font-family:system-ui;display:flex;justify-content:center;align-items:center;height:100vh"><div style="text-align:center"><h1 style="color:#e74c3c;font-size:3rem">⛔</h1><h2>Zugriff verweigert</h2><p style="color:#6b7a94">Nur lokal über 127.0.0.1 zugänglich.</p></div></body></html>', 403
-    # API-Routen zusätzlich per Token absichern (Cookie wird von den Seiten gesetzt)
-    if request.path.startswith('/api/') and _DASHBOARD_TOKEN:
-        tok = request.headers.get('X-Dashboard-Token') or request.cookies.get('dash_token')
-        if not tok or tok != _DASHBOARD_TOKEN:
-            return jsonify(ok=False, error='Ungültiges Dashboard-Token'), 403
+    if request.endpoint in {'dashboard.login', 'dashboard.oauth_callback'}:
+        if not _dashboard_auth_configured():
+            return 'Dashboard-OAuth ist nicht vollständig konfiguriert.', 503
+        return None
+
+    if not _dashboard_auth_configured():
+        if request.path.startswith('/api/'):
+            return jsonify(ok=False, error='Dashboard-OAuth ist nicht konfiguriert.'), 503
+        return 'Dashboard-OAuth ist nicht vollständig konfiguriert.', 503
+
+    user_id = session.get('dashboard_user_id')
+    if user_id is None:
+        if request.path.startswith('/api/'):
+            return jsonify(ok=False, error='Anmeldung erforderlich.'), 401
+        return redirect(url_for('dashboard.login'))
+    if not hmac.compare_digest(str(user_id), str(OWNER_ID)):
+        session.clear()
+        return jsonify(ok=False, error='Keine Berechtigung.'), 403
+
+    if request.method not in _CSRF_SAFE_METHODS:
+        expected = session.get('csrf_token', '')
+        supplied = request.headers.get('X-CSRF-Token') or request.form.get('_csrf_token', '')
+        if not expected or not supplied or not hmac.compare_digest(str(expected), str(supplied)):
+            return jsonify(ok=False, error='Ungültige CSRF-Prüfung.'), 403
+
+
+@dashboard_bp.route('/login')
+def login():
+    state = secrets.token_urlsafe(32)
+    session.clear()
+    session['oauth_state'] = state
+    parameters = urlencode({
+        'client_id': DASHBOARD_CLIENT_ID,
+        'redirect_uri': DASHBOARD_REDIRECT_URI,
+        'response_type': 'code',
+        'scope': 'identify',
+        'state': state,
+    })
+    return redirect(f'{_DISCORD_AUTHORIZE_URL}?{parameters}')
+
+
+@dashboard_bp.route('/oauth/callback')
+def oauth_callback():
+    if request.args.get('error'):
+        session.clear()
+        return 'Discord-Anmeldung wurde abgebrochen.', 401
+
+    state = request.args.get('state', '')
+    expected_state = session.pop('oauth_state', '')
+    code = request.args.get('code', '')
+    if (
+        not state
+        or not expected_state
+        or not hmac.compare_digest(state, expected_state)
+        or not code
+        or len(code) > 2048
+    ):
+        session.clear()
+        return 'Ungültige OAuth-Anfrage.', 400
+
+    try:
+        token_data = _discord_oauth_request(
+            _DISCORD_TOKEN_URL,
+            form={
+                'client_id': DASHBOARD_CLIENT_ID,
+                'client_secret': DASHBOARD_CLIENT_SECRET,
+                'grant_type': 'authorization_code',
+                'code': code,
+                'redirect_uri': DASHBOARD_REDIRECT_URI,
+            },
+        )
+        access_token = token_data.get('access_token')
+        if not access_token or str(token_data.get('token_type', '')).casefold() != 'bearer':
+            raise ValueError('Discord did not return a bearer token')
+        user_data = _discord_oauth_request(_DISCORD_CURRENT_USER_URL, access_token=access_token)
+    except Exception as exc:
+        logger.warning('Discord OAuth fehlgeschlagen: %s', type(exc).__name__)
+        session.clear()
+        return 'Discord-Anmeldung fehlgeschlagen. Bitte versuche es erneut.', 502
+
+    discord_user_id = str(user_data.get('id', ''))
+    if not discord_user_id or not hmac.compare_digest(discord_user_id, str(OWNER_ID)):
+        session.clear()
+        return 'Dieses Discord-Konto darf das Dashboard nicht öffnen.', 403
+
+    session.clear()
+    session.permanent = True
+    session['dashboard_user_id'] = discord_user_id
+    session['csrf_token'] = secrets.token_urlsafe(32)
+    return redirect(url_for('dashboard.index'))
+
+
+@dashboard_bp.route('/logout', methods=['POST'])
+def logout():
+    session.clear()
+    return redirect(url_for('dashboard.login'))
 
 
 @dashboard_bp.after_request
-def _set_token_cookie(response):
-    """Setzt das Token-Cookie auf Seitenantworten, damit API-Calls es mitsenden."""
-    if not request.path.startswith('/api/') and _DASHBOARD_TOKEN:
-        response.set_cookie('dash_token', _DASHBOARD_TOKEN, httponly=True, samesite='Lax')
+def _set_security_headers(response):
+    response.headers.setdefault('Cache-Control', 'no-store')
+    response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    response.headers.setdefault('X-Frame-Options', 'DENY')
+    response.headers.setdefault('Referrer-Policy', 'same-origin')
     return response
 
 # ── Routes ─────────────────────────────────────────────────────────────────────
@@ -634,19 +816,34 @@ def api_guilds():
 
 @dashboard_bp.route('/api/send', methods=['POST'])
 def api_send():
-    data = request.json or {}
-    channel_id = data.get('channel_id', '').strip()
-    content = data.get('content', '').strip()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'ok': False, 'error': 'Ungültige Anfrage'}), 400
+    channel_id = str(data.get('channel_id', '')).strip()
+    content = str(data.get('content', '')).strip()
     if not channel_id or not content:
         return jsonify({'ok': False, 'error': 'channel_id und content erforderlich'}), 400
+    if len(content) > 2000:
+        return jsonify({'ok': False, 'error': 'Nachricht darf höchstens 2000 Zeichen lang sein.'}), 400
     if not _bot:
         return jsonify({'ok': False, 'error': 'Bot nicht verbunden'}), 503
-    channel = _bot.get_channel(int(channel_id))
+    try:
+        channel = _bot.get_channel(int(channel_id))
+    except ValueError:
+        channel = None
     if not channel:
         return jsonify({'ok': False, 'error': f'Kanal {channel_id} nicht gefunden'}), 404
+    _, _, authorization_error = _authorize_guild_actor(
+        channel.guild.id,
+        all_permissions=('manage_messages',),
+    )
+    if authorization_error:
+        return authorization_error
+    bot_member = channel.guild.me
+    if bot_member is None or not channel.permissions_for(bot_member).send_messages:
+        return jsonify({'ok': False, 'error': 'Der Bot darf in diesem Kanal keine Nachrichten senden.'}), 403
     try:
-        future = asyncio.run_coroutine_threadsafe(channel.send(content), _bot.loop)
-        result = future.result(timeout=15)
+        result = _run_on_bot_loop(channel.send(content))
         return jsonify({'ok': True, 'message_id': str(result.id)})
     except Exception as e:
         return jsonify({'ok': False, 'error': str(e)}), 500
@@ -654,14 +851,10 @@ def api_send():
 
 @dashboard_bp.route('/api/exec', methods=['POST'])
 def api_exec():
-    data = request.json or {}
-    requestor_id = int(data.get('requestor_id', 0) or 0)
-    if OWNER_ID and requestor_id != OWNER_ID:
-        return jsonify({'ok': False, 'error': 'Nur der Owner darf Command-Infos abrufen.'}), 403
-    command_name = data.get('command', '').strip().lower()
-    args_str = data.get('args', '').strip()
-    guild_id = data.get('guild_id', '')
-    channel_id = data.get('channel_id', '')
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'ok': False, 'error': 'Ungültige Anfrage'}), 400
+    command_name = str(data.get('command', '')).strip().lower()[:100]
     if not command_name:
         return jsonify({'ok': False, 'error': 'Command-Name erforderlich'}), 400
     if not _bot:
@@ -754,12 +947,30 @@ def api_sse():
 
 @dashboard_bp.route('/api/automute/start', methods=['POST'])
 def api_automute_start():
-    data = request.get_json(force=True)
-    user_id = int(data.get('user_id', 0))
-    guild_id = int(data.get('guild_id', 0))
-    user_name = data.get('user_name', '?')
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(ok=False, error='Ungültige Anfrage'), 400
+    try:
+        user_id = int(data.get('user_id', 0))
+        guild_id = int(data.get('guild_id', 0))
+    except (TypeError, ValueError):
+        return jsonify(ok=False, error='Ungültige Parameter'), 400
     if not user_id or not guild_id:
         return jsonify(ok=False, error='user_id und guild_id erforderlich'), 400
+    guild, actor, authorization_error = _authorize_guild_actor(
+        guild_id,
+        all_permissions=('moderate_members',),
+    )
+    if authorization_error:
+        return authorization_error
+    member = guild.get_member(user_id)
+    bot_member = guild.me
+    if member is None:
+        return jsonify(ok=False, error='Member nicht gefunden'), 404
+    if bot_member is None or not bot_member.guild_permissions.moderate_members:
+        return jsonify(ok=False, error='Der Bot darf diesen Member nicht timeouten.'), 403
+    if member.bot or member.top_role >= actor.top_role or member.top_role >= bot_member.top_role:
+        return jsonify(ok=False, error='Member-Rollenposition erlaubt diese Aktion nicht.'), 403
     # Check mute_immune.txt
     try:
         from core.muteimmune import is_mute_immune
@@ -767,23 +978,55 @@ def api_automute_start():
             return jsonify(ok=False, error='User ist vor Auto-Mute geschützt (mute_immune.txt)', protected=True)
     except Exception as e:
         logger.error(f'Fehler beim mute_immune-Check: {e}')
-    ok = _start_auto_mute(user_id, guild_id, user_name)
-    return jsonify(ok=True, started=ok, user_id=user_id)
+        return jsonify(ok=False, error='Whitelist konnte nicht geprüft werden; Aktion wurde abgebrochen.'), 503
+    until = datetime.now(timezone.utc) + timedelta(hours=24)
+    run_id = None
+    try:
+        run_id = _start_auto_mute(user_id, guild_id, str(member))
+        if run_id is None:
+            return jsonify(ok=False, error='Auto-Mute ist für diesen Member bereits aktiv.'), 409
+        _run_on_bot_loop(member.timeout(until, reason='Auto-Mute vom Dashboard'))
+    except Exception as exc:
+        if run_id is not None:
+            _stop_auto_mute(user_id, guild_id, run_id=run_id)
+        logger.warning('Auto-Mute konnte nicht gestartet werden: %s', type(exc).__name__)
+        return jsonify(ok=False, error='Auto-Mute konnte nicht gestartet werden.'), 500
+    return jsonify(ok=True, started=True, user_id=user_id)
 
 
 @dashboard_bp.route('/api/automute/stop', methods=['POST'])
 def api_automute_stop():
-    data = request.get_json(force=True)
-    user_id = int(data.get('user_id', 0))
-    if not user_id:
-        return jsonify(ok=False, error='user_id erforderlich'), 400
-    ok = _stop_auto_mute(user_id)
-    return jsonify(ok=True, stopped=ok, user_id=user_id)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(ok=False, error='Ungültige Anfrage'), 400
+    try:
+        user_id = int(data.get('user_id', 0))
+        guild_id = int(data.get('guild_id', 0))
+    except (TypeError, ValueError):
+        return jsonify(ok=False, error='Ungültige Parameter'), 400
+    if not user_id or not guild_id:
+        return jsonify(ok=False, error='user_id und guild_id erforderlich'), 400
+    _, _, authorization_error = _authorize_guild_actor(
+        guild_id,
+        all_permissions=('moderate_members',),
+    )
+    if authorization_error:
+        return authorization_error
+    state = _auto_mute_state(user_id, guild_id)
+    if not state or not state.get('active'):
+        return jsonify(ok=False, error='Kein aktiver Auto-Mute für diesen Member auf diesem Server.'), 404
+    ok = _stop_auto_mute(user_id, guild_id)
+    return jsonify(ok=ok, stopped=ok, user_id=user_id)
 
 
 @dashboard_bp.route('/api/automute/status')
 def api_automute_status():
-    active = {str(k): v for k, v in _auto_mutes.items() if v.get('active')}
+    with _auto_mutes_lock:
+        active = {
+            f'{state["guild_id"]}:{user_id}': {key: value for key, value in state.items() if key != 'run_id'}
+            for (guild_id, user_id), state in _auto_mutes.items()
+            if state.get('active')
+        }
     return jsonify(active=active, count=len(active))
 
 
@@ -844,7 +1087,7 @@ def messages_page():
     <script>
     let selCh='',chans=[];
     async function A(u){return(await fetch(u)).json();}
-    function H(s){return s?s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'):'';}
+    function H(s){return s?String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'):'';}
 
     async function loadG(){
       const g=await A('/api/guilds');
@@ -1009,7 +1252,7 @@ def exec_page():
     const CMDS=__CMDS_JSON__;
     let selCmd=null;
 
-    function H(s){return s?s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'):'';}
+    function H(s){return s?String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'):'';}
     async function A(u){return(await fetch(u)).json();}
 
     function renderCmds(cmds){
@@ -1077,40 +1320,108 @@ _ENFORCE_WINDOW_SECONDS = 60
 _ENFORCE_COOLDOWN_SECONDS = 300
 _enforce_lock_until = 0.0
 _enforce_window_start = 0.0
+_enforce_state_lock = threading.Lock()
+
+
+def _reserve_enforce_mute_slot(now: float | None = None):
+    """Atomically reserve one mute slot or return a rate-limit error."""
+    global _enforce_mute_counter, _enforce_lock_until, _enforce_window_start
+    now = _time.time() if now is None else now
+    with _enforce_state_lock:
+        if now < _enforce_lock_until:
+            remaining = max(1, int(_enforce_lock_until - now))
+            return None, (f'Anti-Abuse aktiv: Force-Mutes für {remaining}s gesperrt.', 429)
+        if now - _enforce_window_start > _ENFORCE_WINDOW_SECONDS:
+            _enforce_mute_counter = 0
+            _enforce_window_start = now
+        if _enforce_mute_counter >= _ENFORCE_MUTE_LIMIT:
+            _enforce_lock_until = now + _ENFORCE_COOLDOWN_SECONDS
+            _enforce_mute_counter = 0
+            _enforce_window_start = now
+            return None, (
+                f'Anti-Abuse aktiv: Force-Mutes für {_ENFORCE_COOLDOWN_SECONDS}s gesperrt.',
+                429,
+            )
+        _enforce_mute_counter += 1
+        return _enforce_mute_counter, None
 
 
 def _get_bot():
     return _bot
 
 
+def _run_on_bot_loop(coro, timeout: float = 15):
+    bot = _get_bot()
+    if bot is None or bot.loop.is_closed():
+        raise RuntimeError('Bot ist nicht verbunden.')
+    future = asyncio.run_coroutine_threadsafe(coro, bot.loop)
+    return future.result(timeout=timeout)
+
+
+def _authorize_guild_actor(
+    guild_id,
+    *,
+    all_permissions: tuple[str, ...] = (),
+    any_permissions: tuple[str, ...] = (),
+):
+    bot = _get_bot()
+    if bot is None:
+        return None, None, (jsonify(ok=False, error='Bot nicht verbunden'), 503)
+    try:
+        guild = bot.get_guild(int(guild_id))
+    except (TypeError, ValueError):
+        guild = None
+    if guild is None:
+        return None, None, (jsonify(ok=False, error='Server nicht gefunden'), 404)
+
+    try:
+        actor_id = int(session['dashboard_user_id'])
+        actor = _run_on_bot_loop(guild.fetch_member(actor_id))
+    except discord.NotFound:
+        return None, None, (jsonify(ok=False, error='Du bist kein Mitglied dieses Servers.'), 403)
+    except Exception as exc:
+        logger.warning('Dashboard-Berechtigungsprüfung fehlgeschlagen: %s', type(exc).__name__)
+        return None, None, (jsonify(ok=False, error='Discord-Berechtigungen konnten nicht geprüft werden.'), 503)
+
+    permissions = actor.guild_permissions
+    if not all(getattr(permissions, name, False) for name in all_permissions):
+        return None, None, (jsonify(ok=False, error='Keine Berechtigung für diese Aktion.'), 403)
+    if any_permissions and not any(getattr(permissions, name, False) for name in any_permissions):
+        return None, None, (jsonify(ok=False, error='Keine Berechtigung für diese Aktion.'), 403)
+    return guild, actor, None
+
+
 @dashboard_bp.route('/api/enforce/search')
 def api_enforce_search():
-    bot = _get_bot()
-    if not bot:
-        return jsonify([])
     q = request.args.get('q', '').strip().lower()
     gid = request.args.get('guild_id', '')
+    if not gid:
+        return jsonify(ok=False, error='guild_id erforderlich'), 400
     if not q:
         return jsonify([])
+    q = q[:100]
+    guild, _, authorization_error = _authorize_guild_actor(
+        gid,
+        any_permissions=('moderate_members', 'kick_members', 'manage_guild'),
+    )
+    if authorization_error:
+        return authorization_error
     results = []
-    for g in bot.guilds:
-        if gid and str(g.id) != gid:
+    for member in guild.members:
+        if member.bot:
             continue
-        for m in g.members:
-            if m.bot:
-                continue
-            if q in str(m).lower() or q in str(m.id) or q in (m.display_name or '').lower():
-                results.append({
-                    'id': str(m.id),
-                    'name': str(m),
-                    'display_name': m.display_name,
-                    'avatar': str(m.display_avatar.url) if m.display_avatar else '',
-                    'guild_id': str(g.id),
-                    'guild_name': g.name,
-                    'roles': [r.name for r in m.roles if r.name != '@everyone'],
-                })
-                if len(results) >= 20:
-                    return jsonify(results)
+        if q in str(member).lower() or q in str(member.id) or q in (member.display_name or '').lower():
+            results.append({
+                'id': str(member.id),
+                'name': str(member),
+                'display_name': member.display_name,
+                'avatar': str(member.display_avatar.url) if member.display_avatar else '',
+                'guild_id': str(guild.id),
+                'guild_name': guild.name,
+                'roles': [role.name for role in member.roles if role.name != '@everyone'],
+            })
+            if len(results) >= 20:
+                return jsonify(results)
     return jsonify(results)
 
 
@@ -1119,94 +1430,107 @@ def api_enforce_action():
     global _enforce_mute_counter, _enforce_lock_until, _enforce_window_start
     bot = _get_bot()
     if not bot:
-        return jsonify(ok=False, error='Bot nicht verbunden'), 400
-    data = request.get_json(force=True)
-    user_id = int(data.get('user_id', 0))
-    guild_id = int(data.get('guild_id', 0))
-    action = data.get('action', '')
+        return jsonify(ok=False, error='Bot nicht verbunden'), 503
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(ok=False, error='Ungültige Anfrage'), 400
+    try:
+        user_id = int(data.get('user_id', 0))
+        guild_id = int(data.get('guild_id', 0))
+    except (TypeError, ValueError):
+        return jsonify(ok=False, error='Ungültige Parameter'), 400
+    action = str(data.get('action', ''))
     if not user_id or not guild_id or action not in ('kick', 'mute', 'fullmute'):
         return jsonify(ok=False, error='Ungültige Parameter'), 400
 
-    # Only OWNER can mute/fullmute via dashboard
-    if action in ('mute', 'fullmute'):
-        requestor_id = int(data.get('requestor_id', 0))
-        if not requestor_id or requestor_id != OWNER_ID:
-            return jsonify(ok=False, error='Nur der Owner kann Leute muten.'), 403
-
-    # Anti-Abuse-Rate-Limit für mute/fullmute (generisch, kein Ziel-User-Hardcoding)
-    if action in ('mute', 'fullmute'):
-        now = _time.time()
-        if now < _enforce_lock_until:
-            remaining = int(_enforce_lock_until - now)
-            return jsonify(ok=False, error=f'Anti-Abuse aktiv: Force-Mutes für {remaining}s gesperrt.'), 429
-        if now - _enforce_window_start > _ENFORCE_WINDOW_SECONDS:
-            _enforce_mute_counter = 0
-            _enforce_window_start = now
-        if _enforce_mute_counter >= _ENFORCE_MUTE_LIMIT:
-            _enforce_lock_until = now + _ENFORCE_COOLDOWN_SECONDS
-            _enforce_mute_counter = 0
-            _enforce_window_start = now
-            logger.warning(f'Anti-Abuse: {_ENFORCE_MUTE_LIMIT} Force-Mutes im Fenster, Enforcement für {_ENFORCE_COOLDOWN_SECONDS}s gesperrt.')
-            log_audit_event('anti_abuse_lock', {
-                'executor': 'Anti-Abuse-System',
-                'detail': f'Force-Mutes für {_ENFORCE_COOLDOWN_SECONDS}s gesperrt',
-            })
-            return jsonify(ok=False, error=f'Anti-Abuse aktiv: Force-Mutes für {_ENFORCE_COOLDOWN_SECONDS}s gesperrt.'), 429
+    required_permissions = {
+        'kick': ('kick_members',),
+        'mute': ('moderate_members',),
+        'fullmute': ('moderate_members', 'manage_channels'),
+    }[action]
+    guild, actor, authorization_error = _authorize_guild_actor(
+        guild_id,
+        all_permissions=required_permissions,
+    )
+    if authorization_error:
+        return authorization_error
+    bot_member = guild.me
+    if bot_member is None:
+        return jsonify(ok=False, error='Bot-Mitglied konnte nicht geladen werden.'), 503
+    bot_permission = {
+        'kick': 'kick_members',
+        'mute': 'moderate_members',
+        'fullmute': 'moderate_members',
+    }[action]
+    if not getattr(bot_member.guild_permissions, bot_permission, False):
+        return jsonify(ok=False, error='Dem Bot fehlt die benötigte Server-Berechtigung.'), 403
+    if action == 'fullmute' and not bot_member.guild_permissions.manage_channels:
+        return jsonify(ok=False, error='Dem Bot fehlt die Kanal-Berechtigung.'), 403
 
     # Check mute_immune.txt für mute + fullmute
     if action in ('mute', 'fullmute'):
         try:
             from core.muteimmune import is_mute_immune
             if is_mute_immune(user_id):
-                return jsonify(ok=False, error='User ist vor Auto-Mute geschützt (mute_immune.txt)', protected=True)
+                return jsonify(ok=False, error='User ist vor Auto-Mute geschützt.', protected=True), 403
         except Exception as e:
             logger.error(f'Fehler beim mute_immune-Check: {e}')
+            return jsonify(ok=False, error='Whitelist konnte nicht geprüft werden; Aktion wurde abgebrochen.'), 503
 
-    guild = bot.get_guild(guild_id)
-    if not guild:
-        return jsonify(ok=False, error='Server nicht gefunden'), 404
     member = guild.get_member(user_id)
     if not member:
-        return jsonify(ok=False, error='Member nicht gefunden'), 404
+        try:
+            member = _run_on_bot_loop(guild.fetch_member(user_id))
+        except discord.NotFound:
+            return jsonify(ok=False, error='Member nicht gefunden'), 404
+        except Exception as exc:
+            logger.warning('Dashboard-Zielmitglied konnte nicht geladen werden: %s', type(exc).__name__)
+            return jsonify(ok=False, error='Member konnte nicht geprüft werden.'), 503
+    if member.id == guild.owner_id or member.top_role >= actor.top_role or member.top_role >= bot_member.top_role:
+        return jsonify(ok=False, error='Member-Rollenposition erlaubt diese Aktion nicht.'), 403
+
+    reason_text = str(data.get('reason') or 'Dashboard Enforcement').strip()[:400]
+
+    # Reserve the slot before Discord I/O so concurrent requests cannot all pass
+    # the limit. Failed Discord actions still count as attempted moderation.
+    mute_counter = None
+    if action in ('mute', 'fullmute'):
+        mute_counter, mute_limit_error = _reserve_enforce_mute_slot()
+        if mute_limit_error:
+            logger.warning('Force-Mute-Aktionen durch das Anti-Abuse-Limit gesperrt.')
+            log_audit_event('anti_abuse_lock', {
+                'executor': str(actor),
+                'detail': mute_limit_error[0],
+            })
+            return jsonify(ok=False, error=mute_limit_error[0]), mute_limit_error[1]
 
     try:
         if action == 'kick':
-            if not guild.me.guild_permissions.kick_members:
-                return jsonify(ok=False, error='Keine Kick-Berechtigung'), 403
-            reason = f'Force-Kick von Dashboard ({data.get("reason", "Kein Grund")})'
-            asyncio.run_coroutine_threadsafe(member.kick(reason=reason), _bot.loop)
+            reason = f'Dashboard Kick: {reason_text}'
+            _run_on_bot_loop(member.kick(reason=reason))
             log_audit_event('kick', {
-                'executor': 'Dashboard',
+                'executor': str(actor),
                 'target': str(member),
-                'reason': data.get('reason', ''),
+                'reason': reason_text,
             })
             return jsonify(ok=True, action='kick', user=str(member))
 
         elif action == 'mute':
-            if not guild.me.guild_permissions.moderate_members:
-                return jsonify(ok=False, error='Keine Timeout-Berechtigung'), 403
-            import datetime as _dt
-            until = _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(hours=24)
-            reason = f'Auto-Mute von Dashboard ({data.get("reason", "Kein Grund")})'
-            asyncio.run_coroutine_threadsafe(member.timeout(until, reason=reason), _bot.loop)
-            _enforce_mute_counter += 1
+            until = datetime.now(timezone.utc) + timedelta(hours=24)
+            reason = f'Dashboard Mute: {reason_text}'
+            _run_on_bot_loop(member.timeout(until, reason=reason))
             log_audit_event('mute', {
-                'executor': 'Dashboard',
+                'executor': str(actor),
                 'target': str(member),
-                'reason': data.get('reason', ''),
-                'counter': _enforce_mute_counter,
+                'reason': reason_text,
+                'counter': mute_counter,
             })
-            return jsonify(ok=True, action='mute', user=str(member), counter=_enforce_mute_counter)
+            return jsonify(ok=True, action='mute', user=str(member), counter=mute_counter)
 
         elif action == 'fullmute':
-            if not guild.me.guild_permissions.moderate_members:
-                return jsonify(ok=False, error='Keine Timeout-Berechtigung'), 403
-            if not guild.me.guild_permissions.manage_channels:
-                return jsonify(ok=False, error='Keine Kanal-Berechtigung'), 403
-            import datetime as _dt
-            until = _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(hours=24)
-            reason = f'Full-Mute von Dashboard ({data.get("reason", "Kein Grund")})'
-            tasks = [
+            until = datetime.now(timezone.utc) + timedelta(hours=24)
+            reason = f'Dashboard Full-Mute: {reason_text}'
+            discord_tasks = [
                 member.timeout(until, reason=reason),
             ]
             for ch in guild.text_channels:
@@ -1214,7 +1538,7 @@ def api_enforce_action():
                     overwrite = ch.overwrites_for(member)
                     overwrite.send_messages = False
                     overwrite.add_reactions = False
-                    tasks.append(ch.set_permissions(member, overwrite=overwrite, reason=reason))
+                    discord_tasks.append(ch.set_permissions(member, overwrite=overwrite, reason=reason))
                 except Exception as e:
                     logger.error(f'Full-Mute Kanal-Fehler ({ch.name}): {e}')
             for ch in guild.voice_channels:
@@ -1222,21 +1546,28 @@ def api_enforce_action():
                     overwrite = ch.overwrites_for(member)
                     overwrite.speak = False
                     overwrite.connect = False
-                    tasks.append(ch.set_permissions(member, overwrite=overwrite, reason=reason))
+                    discord_tasks.append(ch.set_permissions(member, overwrite=overwrite, reason=reason))
                 except Exception as e:
                     logger.error(f'Full-Mute Voice-Kanal-Fehler ({ch.name}): {e}')
-            asyncio.run_coroutine_threadsafe(asyncio.gather(*tasks, return_exceptions=True), _bot.loop)
-            _enforce_mute_counter += 1
-            log_audit_event('fullmute', {
-                'executor': 'Dashboard',
-                'target': str(member),
-                'reason': data.get('reason', ''),
-                'counter': _enforce_mute_counter,
-            })
-            return jsonify(ok=True, action='fullmute', user=str(member), counter=_enforce_mute_counter)
 
-    except Exception as e:
-        return jsonify(ok=False, error=str(e)), 500
+            async def apply_fullmute():
+                results = await asyncio.gather(*discord_tasks, return_exceptions=True)
+                failures = [result for result in results if isinstance(result, BaseException)]
+                if failures:
+                    raise RuntimeError(f'{len(failures)} Discord-Aktion(en) sind fehlgeschlagen.') from failures[0]
+
+            _run_on_bot_loop(apply_fullmute())
+            log_audit_event('fullmute', {
+                'executor': str(actor),
+                'target': str(member),
+                'reason': reason_text,
+                'counter': mute_counter,
+            })
+            return jsonify(ok=True, action='fullmute', user=str(member), counter=mute_counter)
+
+    except Exception:
+        logger.exception('Dashboard moderation action failed')
+        return jsonify(ok=False, error='Discord konnte die Moderationsaktion nicht ausführen.'), 502
 
     return jsonify(ok=False, error='Unbekannte Aktion'), 400
 
@@ -1321,7 +1652,7 @@ def enforce_page():
 
     <script>
     var efUser=null,efTimer=null,amActive=false,efList=[];
-    function H(s){return s?s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'):'';}
+    function H(s){return s?String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'):'';}
     function A(u){return fetch(u).then(function(r){return r.json();});}
 
     function loadGuilds(){
@@ -1370,7 +1701,7 @@ def enforce_page():
       var res=document.getElementById('efResult');res.style.display='block';
       res.textContent='⏳ Führe '+action+' an '+efUser.display_name+' aus...';
       fetch('/api/enforce/action',{method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({user_id:efUser.id,guild_id:efUser.guild_id,action:action,reason:document.getElementById('efReason').value||'Dashboard Enforcement',requestor_id:__OWNER_ID__})
+        body:JSON.stringify({user_id:efUser.id,guild_id:efUser.guild_id,action:action,reason:document.getElementById('efReason').value||'Dashboard Enforcement'})
       }).then(function(r){return r.json();}).then(function(d){
         if(d.ok){
           res.textContent='✅ '+d.action.toUpperCase()+' an '+d.user+' (Counter: '+d.counter+'/10)';
@@ -1383,23 +1714,28 @@ def enforce_page():
       }).catch(function(e){res.textContent='❌ '+e.message;});
     }
 
-    function toggleAutoMute(){
+    async function toggleAutoMute(){
       if(!efUser){alert('Member auswählen!');return;}
-      if(amActive){
-        fetch('/api/automute/stop',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({user_id:efUser.id})}).then(function(){
-          amActive=false;updateAMUI();
-        });
-      }else{
-        fetch('/api/automute/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({user_id:efUser.id,guild_id:efUser.guild_id,user_name:efUser.display_name})}).then(function(){
-          amActive=true;updateAMUI();
-        });
+      var starting=!amActive;
+      var url=starting?'/api/automute/start':'/api/automute/stop';
+      var payload={user_id:efUser.id,guild_id:efUser.guild_id};
+      if(starting)payload.user_name=efUser.display_name;
+      try{
+        var response=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+        var result=await response.json();
+        if(!response.ok||!result.ok){alert(result.error||'Auto-Mute konnte nicht aktualisiert werden.');checkAutoMute();return;}
+        amActive=starting?!!result.started:!result.stopped;
+        updateAMUI();
+      }catch(error){
+        alert(error.message);
       }
     }
 
     function checkAutoMute(){
       if(!efUser)return;
       A('/api/automute/status').then(function(st){
-        amActive=!!st.active[efUser.id];updateAMUI();
+        var key=String(efUser.guild_id)+':'+String(efUser.id);
+        amActive=!!st.active[key];updateAMUI();
       });
     }
 
@@ -1427,7 +1763,6 @@ def enforce_page():
     </script>"""
     body = body.replace('__COUNTER__', f'{_enforce_mute_counter}/10')
     from core.config import OWNER_ID
-    body = body.replace('__OWNER_ID__', str(OWNER_ID))
     return _layout('Enforcement', token, body, 'enforce')
 
 
@@ -1471,7 +1806,7 @@ def audit_page():
     <script>
     let auditData=[], auditFilter='all';
     async function A(u){return(await fetch(u)).json();}
-    function H(s){return s?s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'):'';}
+    function H(s){return s?String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'):'';}
 
     const ICONS={kick:'🥾',mute:'🔇',fullmute:'⛔',command:'⚡',role_remove:'🏷️',ban:'🔨',warn:'⚠️'};
 
@@ -1522,12 +1857,21 @@ def audit_page():
 def api_manage_channels():
     guild_id = request.args.get('guild_id', '')
     if not _bot:
-        return jsonify([])
-    guild = _bot.get_guild(int(guild_id)) if guild_id else None
+        return jsonify(ok=False, error='Bot nicht verbunden'), 503
+    try:
+        guild = _bot.get_guild(int(guild_id)) if guild_id else None
+    except (TypeError, ValueError):
+        return jsonify(ok=False, error='Ungültige Server-ID'), 400
     if not guild:
         guild = _bot.guilds[0] if _bot.guilds else None
     if not guild:
         return jsonify([])
+    guild, _, authorization_error = _authorize_guild_actor(
+        guild.id,
+        all_permissions=('manage_channels',),
+    )
+    if authorization_error:
+        return authorization_error
     channels = []
     for ch in guild.channels:
         channels.append({
@@ -1546,18 +1890,34 @@ def api_manage_channels():
 
 @dashboard_bp.route('/api/manage/channels', methods=['POST'])
 def api_manage_channel_create():
-    data = request.get_json(force=True)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(ok=False, error='Ungültige Anfrage'), 400
     guild_id = data.get('guild_id', '')
-    name = data.get('name', '').strip()
+    name = data.get('name', '')
     ch_type = data.get('type', 'text')
     category_id = data.get('category_id', '')
     topic = data.get('topic', '')
-    if not guild_id or not name:
+    if not isinstance(name, str) or not isinstance(topic, str):
+        return jsonify(ok=False, error='Ungültige Parameter'), 400
+    name = name.strip()
+    if not guild_id or not name or len(name) > 100 or len(topic) > 1024:
         return jsonify(ok=False, error='guild_id und name erforderlich'), 400
-    guild = _bot.get_guild(int(guild_id)) if _bot else None
-    if not guild:
-        return jsonify(ok=False, error='Server nicht gefunden'), 404
-    category = guild.get_channel(int(category_id)) if category_id else None
+    guild, actor, authorization_error = _authorize_guild_actor(
+        guild_id,
+        all_permissions=('manage_channels',),
+    )
+    if authorization_error:
+        return authorization_error
+    bot_member = guild.me
+    if bot_member is None or not bot_member.guild_permissions.manage_channels:
+        return jsonify(ok=False, error='Dem Bot fehlt die Kanal-Berechtigung.'), 403
+    try:
+        category = guild.get_channel(int(category_id)) if category_id else None
+    except (TypeError, ValueError):
+        return jsonify(ok=False, error='Ungültige Kategorie-ID'), 400
+    if category_id and not isinstance(category, discord.CategoryChannel):
+        return jsonify(ok=False, error='Kategorie nicht gefunden'), 404
     try:
         if ch_type == 'text':
             coro = guild.create_text_channel(name, category=category, topic=topic, reason='Dashboard')
@@ -1565,9 +1925,8 @@ def api_manage_channel_create():
             coro = guild.create_voice_channel(name, category=category, reason='Dashboard')
         else:
             return jsonify(ok=False, error='Ungültiger Kanaltyp'), 400
-        future = asyncio.run_coroutine_threadsafe(coro, _bot.loop)
-        result = future.result(timeout=15)
-        log_audit_event('channel_create', {'executor': 'Dashboard', 'target': name, 'guild': guild.name})
+        result = _run_on_bot_loop(coro)
+        log_audit_event('channel_create', {'executor': str(actor), 'target': name, 'guild': guild.name})
         return jsonify(ok=True, id=str(result.id), name=result.name)
     except Exception as e:
         return jsonify(ok=False, error=str(e)), 500
@@ -1575,30 +1934,60 @@ def api_manage_channel_create():
 
 @dashboard_bp.route('/api/manage/channels/<channel_id>', methods=['PUT'])
 def api_manage_channel_edit(channel_id):
-    data = request.get_json(force=True)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(ok=False, error='Ungültige Anfrage'), 400
     if not _bot:
         return jsonify(ok=False, error='Bot nicht verbunden'), 503
-    ch = _bot.get_channel(int(channel_id))
+    try:
+        ch = _bot.get_channel(int(channel_id))
+    except (TypeError, ValueError):
+        ch = None
     if not ch:
         return jsonify(ok=False, error='Kanal nicht gefunden'), 404
+    _, actor, authorization_error = _authorize_guild_actor(
+        ch.guild.id,
+        all_permissions=('manage_channels',),
+    )
+    if authorization_error:
+        return authorization_error
+    bot_member = ch.guild.me
+    if bot_member is None or not bot_member.guild_permissions.manage_channels:
+        return jsonify(ok=False, error='Dem Bot fehlt die Kanal-Berechtigung.'), 403
     kwargs = {}
     if 'name' in data:
+        if not isinstance(data['name'], str) or not 1 <= len(data['name'].strip()) <= 100:
+            return jsonify(ok=False, error='Ungültiger Kanalname'), 400
         kwargs['name'] = data['name'].strip()
     if 'topic' in data and hasattr(ch, 'topic'):
+        if not isinstance(data['topic'], str) or len(data['topic']) > 1024:
+            return jsonify(ok=False, error='Ungültiges Thema'), 400
         kwargs['topic'] = data['topic']
     if 'slowmode' in data and hasattr(ch, 'slowmode_delay'):
-        kwargs['slowmode_delay'] = int(data['slowmode'])
+        try:
+            slowmode = int(data['slowmode'])
+        except (TypeError, ValueError):
+            return jsonify(ok=False, error='Ungültiger Slowmode-Wert'), 400
+        if not 0 <= slowmode <= 21600:
+            return jsonify(ok=False, error='Slowmode muss zwischen 0 und 21600 Sekunden liegen.'), 400
+        kwargs['slowmode_delay'] = slowmode
     if 'nsfw' in data and hasattr(ch, 'is_nsfw'):
-        kwargs['nsfw'] = bool(data['nsfw'])
+        if not isinstance(data['nsfw'], bool):
+            return jsonify(ok=False, error='Ungültiger NSFW-Wert'), 400
+        kwargs['nsfw'] = data['nsfw']
     if 'category_id' in data:
-        cat = ch.guild.get_channel(int(data['category_id'])) if data['category_id'] else None
+        try:
+            cat = ch.guild.get_channel(int(data['category_id'])) if data['category_id'] else None
+        except (TypeError, ValueError):
+            return jsonify(ok=False, error='Ungültige Kategorie-ID'), 400
+        if data['category_id'] and not isinstance(cat, discord.CategoryChannel):
+            return jsonify(ok=False, error='Kategorie nicht gefunden'), 404
         kwargs['category'] = cat
     if not kwargs:
         return jsonify(ok=False, error='Keine Änderungen'), 400
     try:
-        future = asyncio.run_coroutine_threadsafe(ch.edit(reason='Dashboard', **kwargs), _bot.loop)
-        future.result(timeout=15)
-        log_audit_event('channel_edit', {'executor': 'Dashboard', 'target': ch.name})
+        _run_on_bot_loop(ch.edit(reason='Dashboard', **kwargs))
+        log_audit_event('channel_edit', {'executor': str(actor), 'target': ch.name})
         return jsonify(ok=True)
     except Exception as e:
         return jsonify(ok=False, error=str(e)), 500
@@ -1608,14 +1997,25 @@ def api_manage_channel_edit(channel_id):
 def api_manage_channel_delete(channel_id):
     if not _bot:
         return jsonify(ok=False, error='Bot nicht verbunden'), 503
-    ch = _bot.get_channel(int(channel_id))
+    try:
+        ch = _bot.get_channel(int(channel_id))
+    except (TypeError, ValueError):
+        ch = None
     if not ch:
         return jsonify(ok=False, error='Kanal nicht gefunden'), 404
+    _, actor, authorization_error = _authorize_guild_actor(
+        ch.guild.id,
+        all_permissions=('manage_channels',),
+    )
+    if authorization_error:
+        return authorization_error
+    bot_member = ch.guild.me
+    if bot_member is None or not bot_member.guild_permissions.manage_channels:
+        return jsonify(ok=False, error='Dem Bot fehlt die Kanal-Berechtigung.'), 403
     name = ch.name
     try:
-        future = asyncio.run_coroutine_threadsafe(ch.delete(reason='Dashboard'), _bot.loop)
-        future.result(timeout=15)
-        log_audit_event('channel_delete', {'executor': 'Dashboard', 'target': name})
+        _run_on_bot_loop(ch.delete(reason='Dashboard'))
+        log_audit_event('channel_delete', {'executor': str(actor), 'target': name})
         return jsonify(ok=True)
     except Exception as e:
         return jsonify(ok=False, error=str(e)), 500
@@ -1673,7 +2073,7 @@ def manage_channels_page():
 
     <script>
     var mcChannels=[], mcSelected=null;
-    function H(s){return s?s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'):'';}
+    function H(s){return s?String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'):'';}
     function A(u){return fetch(u).then(function(r){return r.json();});}
 
     async function loadMCGuilds(){
@@ -1786,12 +2186,21 @@ def manage_channels_page():
 def api_manage_roles():
     guild_id = request.args.get('guild_id', '')
     if not _bot:
-        return jsonify([])
-    guild = _bot.get_guild(int(guild_id)) if guild_id else None
+        return jsonify(ok=False, error='Bot nicht verbunden'), 503
+    try:
+        guild = _bot.get_guild(int(guild_id)) if guild_id else None
+    except ValueError:
+        return jsonify(ok=False, error='Ungültige Server-ID'), 400
     if not guild:
         guild = _bot.guilds[0] if _bot.guilds else None
     if not guild:
         return jsonify([])
+    guild, _, authorization_error = _authorize_guild_actor(
+        guild.id,
+        all_permissions=('manage_roles',),
+    )
+    if authorization_error:
+        return authorization_error
     roles = []
     for r in reversed(guild.roles):
         if r == guild.default_role:
@@ -1813,21 +2222,36 @@ def api_manage_roles():
 
 @dashboard_bp.route('/api/manage/roles', methods=['POST'])
 def api_manage_role_create():
-    data = request.get_json(force=True)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(ok=False, error='Ungültige Anfrage'), 400
     guild_id = data.get('guild_id', '')
-    name = data.get('name', '').strip()
+    name = data.get('name', '')
     color_hex = data.get('color', '#99aab5')
+    if not isinstance(name, str) or not isinstance(color_hex, str):
+        return jsonify(ok=False, error='Ungültige Parameter'), 400
+    name = name.strip()
     if not guild_id or not name:
         return jsonify(ok=False, error='guild_id und name erforderlich'), 400
-    guild = _bot.get_guild(int(guild_id)) if _bot else None
-    if not guild:
-        return jsonify(ok=False, error='Server nicht gefunden'), 404
+    if len(name) > 100:
+        return jsonify(ok=False, error='Rollenname darf höchstens 100 Zeichen lang sein.'), 400
+    guild, actor, authorization_error = _authorize_guild_actor(
+        guild_id,
+        all_permissions=('manage_roles',),
+    )
+    if authorization_error:
+        return authorization_error
+    bot_member = guild.me
+    if bot_member is None or not bot_member.guild_permissions.manage_roles:
+        return jsonify(ok=False, error='Dem Bot fehlt die Rollen-Berechtigung.'), 403
     try:
-        color = discord.Color.from_str(color_hex) if color_hex else discord.Color.default()
+        try:
+            color = discord.Color.from_str(color_hex) if color_hex else discord.Color.default()
+        except ValueError:
+            return jsonify(ok=False, error='Ungültige Rollenfarbe'), 400
         coro = guild.create_role(name=name, color=color, reason='Dashboard')
-        future = asyncio.run_coroutine_threadsafe(coro, _bot.loop)
-        result = future.result(timeout=15)
-        log_audit_event('role_create', {'executor': 'Dashboard', 'target': name, 'guild': guild.name})
+        result = _run_on_bot_loop(coro)
+        log_audit_event('role_create', {'executor': str(actor), 'target': name, 'guild': guild.name})
         return jsonify(ok=True, id=str(result.id), name=result.name)
     except Exception as e:
         return jsonify(ok=False, error=str(e)), 500
@@ -1835,33 +2259,67 @@ def api_manage_role_create():
 
 @dashboard_bp.route('/api/manage/roles/<role_id>', methods=['PUT'])
 def api_manage_role_edit(role_id):
-    data = request.get_json(force=True)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(ok=False, error='Ungültige Anfrage'), 400
     if not _bot:
         return jsonify(ok=False, error='Bot nicht verbunden'), 503
-    role = None
-    for g in _bot.guilds:
-        role = g.get_role(int(role_id))
-        if role:
-            break
+    try:
+        role_id_int = int(role_id)
+    except (TypeError, ValueError):
+        role_id_int = 0
+    role = next((guild.get_role(role_id_int) for guild in _bot.guilds if guild.get_role(role_id_int)), None)
     if not role:
         return jsonify(ok=False, error='Rolle nicht gefunden'), 404
+    guild, actor, authorization_error = _authorize_guild_actor(
+        role.guild.id,
+        all_permissions=('manage_roles',),
+    )
+    if authorization_error:
+        return authorization_error
+    bot_member = guild.me
+    if bot_member is None or not bot_member.guild_permissions.manage_roles:
+        return jsonify(ok=False, error='Dem Bot fehlt die Rollen-Berechtigung.'), 403
+    if role.is_default() or role.managed or role >= actor.top_role or role >= bot_member.top_role:
+        return jsonify(ok=False, error='Rollenposition erlaubt diese Änderung nicht.'), 403
     kwargs = {}
     if 'name' in data:
+        if not isinstance(data['name'], str) or not 1 <= len(data['name'].strip()) <= 100:
+            return jsonify(ok=False, error='Ungültiger Rollenname'), 400
         kwargs['name'] = data['name'].strip()
     if 'color' in data:
-        kwargs['color'] = discord.Color.from_str(data['color'])
+        if not isinstance(data['color'], str):
+            return jsonify(ok=False, error='Ungültige Rollenfarbe'), 400
+        try:
+            kwargs['color'] = discord.Color.from_str(data['color'])
+        except ValueError:
+            return jsonify(ok=False, error='Ungültige Rollenfarbe'), 400
     if 'mentionable' in data:
+        if not isinstance(data['mentionable'], bool):
+            return jsonify(ok=False, error='Ungültiger mentionable-Wert'), 400
         kwargs['mentionable'] = bool(data['mentionable'])
     if 'hoist' in data:
+        if not isinstance(data['hoist'], bool):
+            return jsonify(ok=False, error='Ungültiger hoist-Wert'), 400
         kwargs['hoist'] = bool(data['hoist'])
     if 'permissions' in data:
-        kwargs['permissions'] = discord.Permissions(int(data['permissions']))
+        try:
+            permissions = discord.Permissions(int(data['permissions']))
+        except (TypeError, ValueError):
+            return jsonify(ok=False, error='Ungültige Rollen-Berechtigungen'), 400
+        if not actor.guild_permissions.administrator:
+            grants_unowned_permissions = any(
+                enabled and not getattr(actor.guild_permissions, permission, False)
+                for permission, enabled in permissions
+            )
+            if permissions.administrator or grants_unowned_permissions:
+                return jsonify(ok=False, error='Du darfst keine Berechtigungen vergeben, die du selbst nicht besitzt.'), 403
+        kwargs['permissions'] = permissions
     if not kwargs:
         return jsonify(ok=False, error='Keine Änderungen'), 400
     try:
-        future = asyncio.run_coroutine_threadsafe(role.edit(reason='Dashboard', **kwargs), _bot.loop)
-        future.result(timeout=15)
-        log_audit_event('role_edit', {'executor': 'Dashboard', 'target': role.name})
+        _run_on_bot_loop(role.edit(reason='Dashboard', **kwargs))
+        log_audit_event('role_edit', {'executor': str(actor), 'target': role.name})
         return jsonify(ok=True)
     except Exception as e:
         return jsonify(ok=False, error=str(e)), 500
@@ -1871,18 +2329,28 @@ def api_manage_role_edit(role_id):
 def api_manage_role_delete(role_id):
     if not _bot:
         return jsonify(ok=False, error='Bot nicht verbunden'), 503
-    role = None
-    for g in _bot.guilds:
-        role = g.get_role(int(role_id))
-        if role:
-            break
+    try:
+        role_id_int = int(role_id)
+    except (TypeError, ValueError):
+        role_id_int = 0
+    role = next((guild.get_role(role_id_int) for guild in _bot.guilds if guild.get_role(role_id_int)), None)
     if not role:
         return jsonify(ok=False, error='Rolle nicht gefunden'), 404
+    guild, actor, authorization_error = _authorize_guild_actor(
+        role.guild.id,
+        all_permissions=('manage_roles',),
+    )
+    if authorization_error:
+        return authorization_error
+    bot_member = guild.me
+    if bot_member is None or not bot_member.guild_permissions.manage_roles:
+        return jsonify(ok=False, error='Dem Bot fehlt die Rollen-Berechtigung.'), 403
+    if role.is_default() or role.managed or role >= actor.top_role or role >= bot_member.top_role:
+        return jsonify(ok=False, error='Rollenposition erlaubt diese Löschung nicht.'), 403
     name = role.name
     try:
-        future = asyncio.run_coroutine_threadsafe(role.delete(reason='Dashboard'), _bot.loop)
-        future.result(timeout=15)
-        log_audit_event('role_delete', {'executor': 'Dashboard', 'target': name})
+        _run_on_bot_loop(role.delete(reason='Dashboard'))
+        log_audit_event('role_delete', {'executor': str(actor), 'target': name})
         return jsonify(ok=True)
     except Exception as e:
         return jsonify(ok=False, error=str(e)), 500
@@ -1940,7 +2408,7 @@ def manage_roles_page():
 
     <script>
     var mrRoles=[], mrSelected=null;
-    function H(s){return s?s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'):'';}
+    function H(s){return s?String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'):'';}
     function A(u){return fetch(u).then(function(r){return r.json();});}
 
     var PERM_NAMES={administrator:'Administrator',manage_guild:'Server verwalten',manage_channels:'Kanäle verwalten',manage_roles:'Rollen verwalten',kick_members:'Member kicken',ban_members:'Member bannen',moderate_members:'Member timeouten',manage_messages:'Nachrichten verwalten',mention_everyone:'@everyone erwähnen',manage_webhooks:'Webhooks verwalten',manage_emojis:'Emojis verwalten',view_audit_log:'Audit-Log einsehen',view_channel:'Kanal sehen',send_messages:'Nachrichten senden',read_message_history:'Nachrichtenverlauf lesen',add_reactions:'Reaktionen hinzufügen',connect:'Voice verbinden',speak:'Sprechen',use_application_commands:'Commands nutzen',attach_files:'Dateien anhängen',embed_links:'Embeds einbetten',external_emojis:'Externe Emojis nutzen'};
@@ -2039,23 +2507,79 @@ _EDITOR_ROOTS = {
 _EDITOR_BLOCKED = {'.env', '.env.example', 'bot.db', 'dashboard_token.txt', '.pytest_cache'}
 # Extensions die als Text gelten
 _TEXT_EXTS = {'.py', '.json', '.txt', '.md', '.html', '.css', '.js', '.yml', '.yaml', '.toml', '.cfg', '.ini', '.bat', '.sh', '.env', '.example', '.log'}
+_EDITOR_WRITE_EXTS = {'.py', '.json', '.txt', '.md', '.html', '.css', '.js', '.yml', '.yaml', '.toml', '.cfg', '.ini'}
+_EDITOR_BLOCKED_PARTS = {
+    '.git', '.pytest_cache', '__pycache__', 'node_modules', 'venv', '.venv',
+    'data', 'backups', 'transcripts', 'secrets', 'credentials', 'logs',
+}
+_EDITOR_SECRET_SUFFIXES = {'.db', '.sqlite', '.sqlite3', '.pem', '.key', '.p12', '.pfx'}
 
 
-def _safe_path(rel_path: str):
-    """Gibt den absoluten Pfad zurück, schützt vor Directory-Traversal."""
-    clean = rel_path.replace('\\\\', '/').lstrip('/')
-    parts = [p for p in clean.split('/') if p and p != '..']
-    if not parts:
+def _editor_path_is_sensitive(path: Path) -> bool:
+    parts = [part.casefold() for part in path.parts]
+    if any(part in _EDITOR_BLOCKED_PARTS for part in parts):
+        return True
+    name = path.name.casefold()
+    if name in _EDITOR_BLOCKED or name.startswith('.env.'):
+        return True
+    if any(word in name for word in ('token', 'secret', 'credential')):
+        return True
+    return path.suffix.casefold() in _EDITOR_SECRET_SUFFIXES or name.endswith(('.db-wal', '.db-shm', '.sqlite-wal', '.sqlite-shm'))
+
+
+def _editor_root_path(root_key: str):
+    try:
+        root = Path(_EDITOR_ROOTS[root_key]).resolve()
+        project_root = Path(_EDITOR_ROOTS['discord_bot']).resolve()
+    except (KeyError, OSError, RuntimeError, TypeError):
+        return None
+    if root_key != 'discord_bot' and not _is_relative_to(root, project_root):
+        return None
+    return root
+
+
+def _safe_path(rel_path: str, *, for_write: bool = False):
+    """Resolve a workspace-relative editor path and reject traversal and secrets."""
+    if not isinstance(rel_path, str) or not rel_path or len(rel_path) > 4096 or '\x00' in rel_path:
+        return None
+    clean = rel_path.replace('\\', '/')
+    windows_path = PureWindowsPath(clean)
+    if clean.startswith('/') or windows_path.is_absolute() or windows_path.drive:
+        return None
+    parts = clean.split('/')
+    if not parts or any(part in ('', '.', '..') or ':' in part for part in parts):
         return None
     root_key = parts[0]
     if root_key not in _EDITOR_ROOTS:
         return None
-    abs_path = Path(_EDITOR_ROOTS[root_key]) / '/'.join(parts[1:])
-    abs_path = abs_path.resolve()
-    root = Path(_EDITOR_ROOTS[root_key]).resolve()
-    if not str(abs_path).startswith(str(root)):
+    root = _editor_root_path(root_key)
+    if root is None:
         return None
+    try:
+        abs_path = root.joinpath(*parts[1:]).resolve()
+        relative = abs_path.relative_to(root)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if _editor_path_is_sensitive(Path(*parts[1:])) or _editor_path_is_sensitive(abs_path):
+        return None
+    if for_write:
+        allowed_roots = (_editor_root_path('core'), _editor_root_path('cogs'))
+        if not any(
+            allowed_root is not None and _is_relative_to(abs_path, allowed_root)
+            for allowed_root in allowed_roots
+        ):
+            return None
+        if not relative.parts or abs_path.suffix.casefold() not in _EDITOR_WRITE_EXTS:
+            return None
     return abs_path
+
+
+def _is_relative_to(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
 
 
 def _scan_tree(path: Path, rel_root: str, depth: int = 0):
@@ -2065,12 +2589,16 @@ def _scan_tree(path: Path, rel_root: str, depth: int = 0):
         return items
     try:
         entries = sorted(path.iterdir(), key=lambda e: (not e.is_dir(), e.name.lower()))
-    except PermissionError:
+    except (OSError, PermissionError):
         return items
     for entry in entries:
+        if entry.is_symlink():
+            continue
         if entry.name.startswith('.') and entry.name not in ('.env.example',):
             continue
         if entry.name in ('__pycache__', '.pytest_cache', '.git', 'node_modules', 'backups', 'transcripts', 'data'):
+            continue
+        if _editor_path_is_sensitive(entry):
             continue
         if entry.is_dir():
             children = _scan_tree(entry, rel_root, depth + 1)
@@ -2088,8 +2616,8 @@ def _scan_tree(path: Path, rel_root: str, depth: int = 0):
 def api_editor_tree():
     tree = []
     for key, root in _EDITOR_ROOTS.items():
-        root_path = Path(root)
-        if root_path.exists():
+        root_path = _editor_root_path(key)
+        if root_path and root_path.exists():
             children = _scan_tree(root_path, key)
             tree.append({'name': key, 'type': 'dir', 'children': children})
     return jsonify(tree)
@@ -2099,29 +2627,42 @@ def api_editor_tree():
 def api_editor_read():
     path = request.args.get('path', '')
     abs_path = _safe_path(path)
-    if not abs_path or not abs_path.exists():
+    if not abs_path or not abs_path.is_file():
         return jsonify(ok=False, error='Datei nicht gefunden'), 404
     if abs_path.name in _EDITOR_BLOCKED:
         return jsonify(ok=False, error='Datei ist gesperrt'), 403
-    if abs_path.stat().st_size > 2_000_000:
-        return jsonify(ok=False, error='Datei zu groß (>2MB)'), 400
     try:
-        content = abs_path.read_text(encoding='utf-8', errors='replace')
-        return jsonify(ok=True, content=content, path=path, name=abs_path.name, size=abs_path.stat().st_size)
+        content_bytes = abs_path.read_bytes()
+        if len(content_bytes) > 2_000_000:
+            return jsonify(ok=False, error='Datei zu groß (>2MB)'), 400
+        content = content_bytes.decode('utf-8', errors='replace')
+        return jsonify(ok=True, content=content, path=path, name=abs_path.name, size=len(content_bytes))
     except Exception as e:
         return jsonify(ok=False, error=str(e)), 500
 
 
 @dashboard_bp.route('/api/editor/file', methods=['PUT'])
 def api_editor_save():
-    data = request.get_json(force=True)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(ok=False, error='Ungültige Anfrage'), 400
     path = data.get('path', '')
     content = data.get('content', '')
-    abs_path = _safe_path(path)
+    if not isinstance(content, str):
+        return jsonify(ok=False, error='Ungültiger oder zu großer Dateiinhalt'), 400
+    try:
+        content_size = len(content.encode('utf-8'))
+    except UnicodeEncodeError:
+        return jsonify(ok=False, error='Dateiinhalt ist kein gültiger UTF-8-Text'), 400
+    if content_size > 2_000_000:
+        return jsonify(ok=False, error='Ungültiger oder zu großer Dateiinhalt'), 400
+    abs_path = _safe_path(path, for_write=True)
     if not abs_path:
         return jsonify(ok=False, error='Ungültiger Pfad'), 400
     if abs_path.name in _EDITOR_BLOCKED:
         return jsonify(ok=False, error='Datei ist gesperrt'), 403
+    if not abs_path.is_file():
+        return jsonify(ok=False, error='Datei nicht gefunden'), 404
     try:
         abs_path.parent.mkdir(parents=True, exist_ok=True)
         abs_path.write_text(content, encoding='utf-8')
@@ -2134,8 +2675,8 @@ def api_editor_save():
 @dashboard_bp.route('/api/editor/file', methods=['DELETE'])
 def api_editor_delete():
     path = request.args.get('path', '')
-    abs_path = _safe_path(path)
-    if not abs_path or not abs_path.exists():
+    abs_path = _safe_path(path, for_write=True)
+    if not abs_path or not abs_path.is_file():
         return jsonify(ok=False, error='Datei nicht gefunden'), 404
     if abs_path.name in _EDITOR_BLOCKED:
         return jsonify(ok=False, error='Datei ist gesperrt'), 403
@@ -2149,16 +2690,19 @@ def api_editor_delete():
 
 @dashboard_bp.route('/api/editor/file', methods=['POST'])
 def api_editor_create():
-    data = request.get_json(force=True)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(ok=False, error='Ungültige Anfrage'), 400
     path = data.get('path', '')
-    abs_path = _safe_path(path)
+    abs_path = _safe_path(path, for_write=True)
     if not abs_path:
         return jsonify(ok=False, error='Ungültiger Pfad'), 400
     if abs_path.exists():
         return jsonify(ok=False, error='Datei existiert bereits'), 409
     try:
         abs_path.parent.mkdir(parents=True, exist_ok=True)
-        abs_path.write_text('', encoding='utf-8')
+        with abs_path.open('x', encoding='utf-8'):
+            pass
         log_audit_event('file_create', {'executor': 'Dashboard', 'target': path})
         return jsonify(ok=True)
     except Exception as e:
@@ -2297,7 +2841,7 @@ def editor_page():
     var edActive=null;
     var edModified={};
 
-    function H(s){return s?s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'):'';}
+    function H(s){return s?String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'):'';}
     function A(u){return fetch(u).then(function(r){return r.json();});}
 
     function extClass(ext){
@@ -2522,6 +3066,15 @@ def editor_page():
 
 def _create_app():
     app = Flask(__name__, template_folder='templates')
+    app.secret_key = DASHBOARD_SESSION_SECRET or None
+    app.config.update(
+        SESSION_COOKIE_NAME='dashboard_session',
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE='Lax',
+        SESSION_COOKIE_SECURE=DASHBOARD_COOKIE_SECURE,
+        PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
+        MAX_CONTENT_LENGTH=2 * 1024 * 1024,
+    )
     app.register_blueprint(dashboard_bp)
     return app
 

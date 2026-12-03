@@ -1,6 +1,9 @@
 """Schematics: Bauplan-Bibliothek für den SMP (Owner kann Dateien hinzufügen)."""
 import re
+import shutil
+import zipfile
 from pathlib import Path
+from pathlib import PurePosixPath, PureWindowsPath
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -20,6 +23,9 @@ from core.logging import logger
 SCHEMATICS_DIR = PROJECT_ROOT / 'data' / 'schematics'
 ALLOWED_EXTENSIONS = ('.schem', '.schematic', '.litematic', '.zip')
 MAX_FILE_MB = 25
+MAX_ZIP_FILES = 2000
+MAX_ZIP_MEMBER_BYTES = 50 * 1024 * 1024
+MAX_ZIP_TOTAL_BYTES = 100 * 1024 * 1024
 
 
 def _sanitize_filename(name: str) -> str:
@@ -35,23 +41,73 @@ def _size_text(size: int) -> str:
 
 def _safe_extract(zip_path: Path, extract_dir: Path) -> list[str]:
     """Entpackt eine Zip sicher: verhindert Path-Traversal (Zip-Slip), nur flache Dateien."""
-    import zipfile
-    import shutil
-    extracted = []
     with zipfile.ZipFile(zip_path, 'r') as zf:
-        for member in zf.namelist():
-            if member.endswith('/'):
+        members = zf.infolist()
+        if len(members) > MAX_ZIP_FILES:
+            raise ValueError('Zip enthält zu viele Einträge.')
+
+        entries = []
+        seen_names = set()
+        declared_total = 0
+        reserved_names = {
+            'CON', 'PRN', 'AUX', 'NUL',
+            *(f'COM{i}' for i in range(1, 10)),
+            *(f'LPT{i}' for i in range(1, 10)),
+        }
+        for info in members:
+            if info.is_dir():
                 continue
-            name = Path(member).name
-            if not name or name in ('.', '..') or '..' in name or name.startswith('/'):
-                raise ValueError(f'Ungültiger Dateiname in Zip: {member!r}')
-            extracted.append(name)
-        extract_dir.mkdir(parents=True, exist_ok=True)
-        for member in extracted:
-            dst = extract_dir / Path(member).name
-            with zf.open(member) as src, dst.open('wb') as out:
-                shutil.copyfileobj(src, out)
-    return extracted
+            normalized = info.filename.replace('\\', '/')
+            windows_path = PureWindowsPath(normalized)
+            parts = PurePosixPath(normalized).parts
+            if (
+                not normalized
+                or normalized.startswith('/')
+                or windows_path.drive
+                or any(part in ('', '.', '..') for part in parts)
+            ):
+                raise ValueError(f'Ungültiger Dateiname in Zip: {info.filename!r}')
+            name = PurePosixPath(normalized).name
+            if (
+                not name
+                or any(char in name for char in '<>:"/\\\\|?*')
+                or name.endswith(('.', ' '))
+                or name.split('.')[0].upper() in reserved_names
+            ):
+                raise ValueError(f'Ungültiger Dateiname in Zip: {info.filename!r}')
+            if name.casefold() in seen_names:
+                raise ValueError(f'Doppelte Dateinamen in Zip: {name!r}')
+            if info.file_size < 0 or info.file_size > MAX_ZIP_MEMBER_BYTES:
+                raise ValueError(f'Datei in Zip überschreitet das Limit: {name!r}')
+            declared_total += info.file_size
+            if declared_total > MAX_ZIP_TOTAL_BYTES:
+                raise ValueError('Entpackte Zip überschreitet das 100-MB-Limit.')
+            seen_names.add(name.casefold())
+            entries.append((info, name))
+
+        if not entries:
+            raise ValueError('Zip enthält keine Dateien.')
+
+        extract_dir.parent.mkdir(parents=True, exist_ok=True)
+        extract_dir.mkdir(exist_ok=False)
+        extracted = []
+        actual_total = 0
+        try:
+            for info, name in entries:
+                destination = extract_dir / name
+                actual_member = 0
+                with zf.open(info) as source, destination.open('xb') as output:
+                    while chunk := source.read(1024 * 1024):
+                        actual_member += len(chunk)
+                        actual_total += len(chunk)
+                        if actual_member > MAX_ZIP_MEMBER_BYTES or actual_total > MAX_ZIP_TOTAL_BYTES:
+                            raise ValueError('Entpackte Zip überschreitet das Größenlimit.')
+                        output.write(chunk)
+                extracted.append(name)
+        except Exception:
+            shutil.rmtree(extract_dir, ignore_errors=True)
+            raise
+        return extracted
 
 
 class SchematicsCog(commands.Cog):
@@ -118,12 +174,10 @@ class SchematicsCog(commands.Cog):
             zip_path.unlink()  # Zip nach Entpacken löschen
         except zipfile.BadZipFile:
             zip_path.unlink()
-            shutil.rmtree(extract_dir, ignore_errors=True)
             await interaction.response.send_message('Die Datei ist keine gültige Zip-Datei.', ephemeral=True)
             return False
         except Exception as e:
             zip_path.unlink()
-            shutil.rmtree(extract_dir, ignore_errors=True)
             await interaction.response.send_message(f'Entpacken fehlgeschlagen: {e}', ephemeral=True)
             return False
         if not add_schematic(name, beschreibung, str(extract_dir), attachment.size, str(interaction.user), kategorie.strip()):
@@ -201,8 +255,6 @@ class SchematicsCog(commands.Cog):
                 logger.error(f'Zip-Entpacken fehlgeschlagen: {e}')
                 try:
                     target.unlink()
-                    import shutil
-                    shutil.rmtree(extract_dir, ignore_errors=True)
                 except Exception:
                     pass
                 await interaction.response.send_message(f'Zip konnte nicht entpackt werden: {e}', ephemeral=True)
@@ -214,6 +266,8 @@ class SchematicsCog(commands.Cog):
                 target.unlink()
             except Exception:
                 pass
+            if suffix == '.zip':
+                shutil.rmtree(extract_dir, ignore_errors=True)
             await interaction.response.send_message('Datenbank-Eintrag fehlgeschlagen.', ephemeral=True)
             return
         embed = discord.Embed(

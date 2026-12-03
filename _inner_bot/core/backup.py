@@ -35,7 +35,7 @@ def _safe_relative(path: Path, root: Path) -> str:
 
 def _copy_sqlite_consistently(source_path: Path, destination_path: Path) -> None:
     destination_path.parent.mkdir(parents=True, exist_ok=True)
-    source = sqlite3.connect(str(source_path), check_same_thread=False)
+    source = sqlite3.connect(str(source_path), timeout=5)
     target = sqlite3.connect(str(destination_path))
     try:
         source.backup(target)
@@ -176,7 +176,14 @@ def prune_backups(backup_dir: Path, keep: int = 288) -> list[Path]:
     """Behält die neuesten `keep` Backups und löscht ältere ZIPs."""
     backup_dir = Path(backup_dir)
     keep = max(1, int(keep))
-    backups = sorted(backup_dir.glob("scratchai_backup_*.zip"), key=lambda p: p.stat().st_mtime, reverse=True)
+    # Filesystems can give several newly written backups the same mtime.
+    # The generated filename also carries a UTC timestamp, so use it as a
+    # deterministic tie-breaker when pruning.
+    backups = sorted(
+        backup_dir.glob("scratchai_backup_*.zip"),
+        key=lambda p: (p.stat().st_mtime, p.name),
+        reverse=True,
+    )
     removed: list[Path] = []
     for path in backups[keep:]:
         path.unlink(missing_ok=True)

@@ -1,6 +1,7 @@
 """Pillow-Generierung von Willkommens- und Rank-Cards."""
 import asyncio
 import io
+import urllib.parse
 import urllib.request
 
 try:
@@ -21,10 +22,18 @@ def _round_corner(img, radius):
 
 def _load_avatar(url, size):
     try:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme != 'https' or parsed.hostname not in {'cdn.discordapp.com', 'media.discordapp.net'}:
+            return None
         req = urllib.request.Request(url, headers={'User-Agent': 'ScratchAI-Bot/1.0'})
         with urllib.request.urlopen(req, timeout=8) as resp:
-            data = resp.read()
-        av = Image.open(io.BytesIO(data)).convert('RGBA').resize((size, size), Image.LANCZOS)
+            data = resp.read(4 * 1024 * 1024 + 1)
+        if len(data) > 4 * 1024 * 1024:
+            return None
+        with Image.open(io.BytesIO(data)) as source:
+            if source.width > 8192 or source.height > 8192 or source.width * source.height > 16_000_000:
+                return None
+            av = source.convert('RGBA').resize((size, size), Image.LANCZOS)
         return _round_corner(av, size // 2)
     except Exception:
         return None

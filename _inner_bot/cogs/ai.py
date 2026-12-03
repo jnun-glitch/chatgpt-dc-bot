@@ -14,6 +14,45 @@ from core.utils import _require_verified
 from core.views import FeedbackView
 from core.logging import logger
 
+MAX_SB3_BYTES = 8 * 1024 * 1024
+MAX_SB3_ENTRIES = 5000
+MAX_SB3_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
+MAX_PROJECT_JSON_BYTES = 4 * 1024 * 1024
+
+
+def _read_sb3_project(sb3_bytes: bytes) -> tuple[dict, list[str]]:
+    """Validate an SB3 archive before bounded decompression and JSON parsing."""
+    if len(sb3_bytes) > MAX_SB3_BYTES:
+        raise ValueError("SB3-Archiv ist größer als 8 MB.")
+
+    with zipfile.ZipFile(io.BytesIO(sb3_bytes)) as archive:
+        entries = archive.infolist()
+        if len(entries) > MAX_SB3_ENTRIES:
+            raise ValueError("SB3-Archiv enthält zu viele Dateien.")
+
+        total_size = sum(entry.file_size for entry in entries)
+        if total_size > MAX_SB3_UNCOMPRESSED_BYTES:
+            raise ValueError("SB3-Archiv ist entpackt größer als 64 MB.")
+
+        projects = [entry for entry in entries if entry.filename == "project.json"]
+        if len(projects) != 1:
+            raise ValueError("SB3-Archiv muss genau eine project.json enthalten.")
+        project_entry = projects[0]
+        if project_entry.file_size > MAX_PROJECT_JSON_BYTES:
+            raise ValueError("project.json ist größer als 4 MB.")
+
+        with archive.open(project_entry) as project_file:
+            project_bytes = project_file.read(MAX_PROJECT_JSON_BYTES + 1)
+        if len(project_bytes) > MAX_PROJECT_JSON_BYTES:
+            raise ValueError("project.json ist größer als 4 MB.")
+
+        project = json.loads(project_bytes)
+        if not isinstance(project, dict) or not isinstance(project.get("targets"), list):
+            raise ValueError("project.json hat ein ungültiges Format.")
+        if any(not isinstance(target, dict) for target in project["targets"]):
+            raise ValueError("project.json enthält ungültige Targets.")
+        return project, [entry.filename for entry in entries]
+
 _ask_rate_limit: dict[tuple[int | None, int], deque] = {}
 _ASK_LIMIT = 5
 _ASK_WINDOW = 60.0
@@ -97,19 +136,27 @@ class AICog(commands.Cog):
     @app_commands.describe(datei='Deine .sb3 Scratch-Datei')
     async def cmd_analyze(self, interaction: discord.Interaction, datei: discord.Attachment):
         if not await _require_verified(interaction): return
-        if not datei.filename.lower().endswith('.sb3') or (datei.size and datei.size > 8 * 1024 * 1024):
-            await interaction.response.send_message('❌ Bitte lade eine gültige `.sb3` Datei bis maximal 8 MB hoch.', ephemeral=True); return
+        if not datei.filename.lower().endswith('.sb3') or datei.size > MAX_SB3_BYTES:
+            await interaction.response.send_message('Bitte lade eine gültige SB3-Datei bis maximal 8 MB hoch.', ephemeral=True); return
         await interaction.response.defer(thinking=True)
         try:
             sb3_bytes = await datei.read()
-            with zipfile.ZipFile(io.BytesIO(sb3_bytes)) as zf:
-                project_json = json.loads(zf.read('project.json'))
-                targets = project_json.get('targets', []); sprites = [t for t in targets if not t.get('isStage', False)]; stage = next((t for t in targets if t.get('isStage', False)), None)
-                total_costumes = sum(len(t.get('costumes', [])) for t in targets); total_sounds = sum(len(t.get('sounds', [])) for t in targets); total_blocks = sum(len(t.get('blocks', {})) for t in targets)
-                embed = discord.Embed(title='SB3 Analyse', description=f'**Datei:** {datei.filename}\n**Größe:** {len(sb3_bytes)/1024:.1f} KB', color=discord.Color.blue())
-                for name, value in [('Sprites',len(sprites)),('Bühne','Ja' if stage else 'Nein'),('Blöcke',total_blocks),('Kostüme',total_costumes),('Sounds',total_sounds),('SVG-Dateien',sum(n.endswith('.svg') for n in zf.namelist())),('WAV-Dateien',sum(n.endswith('.wav') for n in zf.namelist()))]: embed.add_field(name=name,value=str(value),inline=True)
-                if sprites: embed.add_field(name='Sprite-Liste', value='\n'.join(f'• {s.get("name","Unbekannt")} ({len(s.get("costumes",[]))} Costumes)' for s in sprites[:10]), inline=False)
-                await interaction.followup.send(embed=embed)
+            if len(sb3_bytes) > MAX_SB3_BYTES:
+                raise ValueError("SB3-Archiv ist größer als 8 MB.")
+            project_json, filenames = await asyncio.to_thread(_read_sb3_project, sb3_bytes)
+            targets = project_json["targets"]
+            sprites = [target for target in targets if not target.get("isStage", False)]
+            stage = next((target for target in targets if target.get("isStage", False)), None)
+            costumes = lambda target: target.get("costumes") if isinstance(target.get("costumes"), list) else []
+            sounds = lambda target: target.get("sounds") if isinstance(target.get("sounds"), list) else []
+            blocks = lambda target: target.get("blocks") if isinstance(target.get("blocks"), dict) else {}
+            total_costumes = sum(len(costumes(target)) for target in targets)
+            total_sounds = sum(len(sounds(target)) for target in targets)
+            total_blocks = sum(len(blocks(target)) for target in targets)
+            embed = discord.Embed(title='SB3 Analyse', description=f'**Datei:** {datei.filename}\n**Größe:** {len(sb3_bytes)/1024:.1f} KB', color=discord.Color.blue())
+            for name, value in [('Sprites',len(sprites)),('Bühne','Ja' if stage else 'Nein'),('Blöcke',total_blocks),('Kostüme',total_costumes),('Sounds',total_sounds),('SVG-Dateien',sum(n.lower().endswith('.svg') for n in filenames)),('WAV-Dateien',sum(n.lower().endswith('.wav') for n in filenames))]: embed.add_field(name=name,value=str(value),inline=True)
+            if sprites: embed.add_field(name='Sprite-Liste', value='\n'.join(f'• {s.get("name","Unbekannt")} ({len(costumes(s))} Costumes)' for s in sprites[:10]), inline=False)
+            await interaction.followup.send(embed=embed)
         except zipfile.BadZipFile: await interaction.followup.send('Die Datei ist keine gültige SB3/ZIP-Datei.')
         except Exception:
             logger.exception('Analyze error'); await interaction.followup.send('Die SB3-Analyse ist fehlgeschlagen.')

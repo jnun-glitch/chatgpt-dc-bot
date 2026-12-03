@@ -38,6 +38,14 @@ BOT_SECRET = _env_text("BOT_SECRET")
 N8N_WEBHOOK_URL = _env_text("N8N_WEBHOOK_URL", "http://localhost:5678/webhook/ticket-analyze")
 OWNER_ID = _env_int("OWNER_ID", 0)
 ADMIN_LOG_CHANNEL_ID = _env_int("ADMIN_LOG_CHANNEL_ID", 1518606440472776858)
+DASHBOARD_CLIENT_ID = _env_text("DASHBOARD_CLIENT_ID")
+DASHBOARD_CLIENT_SECRET = _env_text("DASHBOARD_CLIENT_SECRET")
+DASHBOARD_REDIRECT_URI = _env_text("DASHBOARD_REDIRECT_URI")
+DASHBOARD_SESSION_SECRET = _env_text("DASHBOARD_SESSION_SECRET")
+DASHBOARD_COOKIE_SECURE = _env_text("DASHBOARD_COOKIE_SECURE", "false").casefold() in {
+    "1", "true", "yes", "on",
+}
+TRANSCRIPT_RETENTION_DAYS = min(3650, max(1, _env_int("TRANSCRIPT_RETENTION_DAYS", 30)))
 
 # Persistente Bot-Daten. Leere Env-Werte gelten bewusst als "nicht gesetzt",
 # damit z. B. DB_PATH= nicht versehentlich zum aktuellen Verzeichnis "." wird.

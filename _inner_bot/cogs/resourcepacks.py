@@ -12,7 +12,7 @@ import re
 import shutil
 import sqlite3
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 import discord
@@ -165,6 +165,15 @@ def _validate_icon(data: bytes) -> bool:
     return data.startswith(b"\x89PNG\r\n\x1a\n")
 
 
+def _is_child_path(path: Path, root: Path) -> bool:
+    """Return whether the resolved path is strictly below the resolved root."""
+    try:
+        relative = Path(path).resolve().relative_to(Path(root).resolve())
+        return bool(relative.parts)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def _validate_zip(path: Path) -> dict[str, Any]:
     """Prüft und analysiert eine Resource-Pack-ZIP sicher, ohne sie zu entpacken."""
     max_uncompressed = MAX_UNCOMPRESSED_MB * 1024 * 1024
@@ -180,12 +189,24 @@ def _validate_zip(path: Path) -> dict[str, Any]:
         total_uncompressed = 0
         for info in infos:
             raw_name = info.filename.replace("\\", "/")
-            normalized = Path(raw_name)
-            if "\x00" in raw_name or normalized.is_absolute() or any(part == ".." for part in normalized.parts):
+            posix_name = PurePosixPath(raw_name)
+            windows_name = PureWindowsPath(raw_name)
+            path_parts = raw_name.split("/")
+            if info.is_dir() and path_parts and path_parts[-1] == "":
+                path_parts.pop()
+            if (
+                "\x00" in raw_name
+                or posix_name.is_absolute()
+                or windows_name.is_absolute()
+                or windows_name.drive
+                or not path_parts
+                or any(part in ("", ".", "..") for part in path_parts)
+                or any(":" in part for part in path_parts)
+            ):
                 raise ValueError(f"Unsicherer ZIP-Pfad erkannt: {info.filename!r}")
-            if info.filename in seen:
+            if raw_name in seen:
                 raise ValueError(f"Doppelter ZIP-Eintrag: {info.filename!r}")
-            seen.add(info.filename)
+            seen.add(raw_name)
             # Symlinks/Unix-Sonderdateien nicht akzeptieren.
             mode = (info.external_attr >> 16) & 0o170000
             if mode in (0o120000, 0o010000, 0o020000, 0o060000):
@@ -284,8 +305,12 @@ def _extract_zip_secure(zip_path: Path, target_dir: Path, prefix: str = "") -> N
                 if prefix and rel.startswith(prefix):
                     rel = rel[len(prefix):]
                 dest = (target_dir / rel).resolve()
-                if not str(dest).startswith(str(root) + str(Path("/"))):
+                try:
+                    relative = dest.relative_to(root)
+                except ValueError:
                     raise ValueError("ZIP-Eintrag verlässt den Zielordner.")
+                if not relative.parts and not info.is_dir():
+                    raise ValueError("ZIP-Datei darf den Zielordner nicht überschreiben.")
                 if info.is_dir():
                     dest.mkdir(parents=True, exist_ok=True)
                     continue
@@ -481,7 +506,7 @@ class ResourcePacksCog(commands.Cog):
         try:
             p = Path(pack["file_path"]).resolve()
             root = RESOURCEPACKS_DIR.resolve()
-            if p != root and not str(p).startswith(str(root) + str(Path("/"))):
+            if not _is_child_path(p, root):
                 raise ValueError("Dateipfad liegt außerhalb des Resource-Pack-Ordners.")
             if p.is_dir():
                 shutil.rmtree(p)
