@@ -100,7 +100,11 @@ impl YoutubeClient {
         let body = self.get_limited(url).await?;
         let response: ChannelListResponse =
             serde_json::from_slice(&body).context("YouTube returned invalid JSON")?;
-        let item = response.items.into_iter().next().context("YouTube channel not found")?;
+        let item = response
+            .items
+            .into_iter()
+            .next()
+            .context("YouTube channel not found")?;
         Ok(YoutubeChannel {
             id: item.id,
             handle: item.snippet.custom_url,
@@ -183,8 +187,10 @@ pub fn normalize_channel_input(input: &str) -> Result<String> {
     };
     let url = Url::parse(&candidate).context("Invalid YouTube channel URL")?;
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-    if !matches!(host.as_str(), "youtube.com" | "www.youtube.com" | "m.youtube.com")
-        || !url.username().is_empty()
+    if !matches!(
+        host.as_str(),
+        "youtube.com" | "www.youtube.com" | "m.youtube.com"
+    ) || !url.username().is_empty()
         || url.password().is_some()
         || url.port().is_some()
     {
@@ -217,7 +223,9 @@ fn is_channel_id(value: &str) -> bool {
     value.len() >= 22
         && value.len() <= 64
         && value.starts_with("UC")
-        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
 fn is_handle(value: &str) -> bool {
@@ -297,7 +305,10 @@ mod tests {
 
     #[test]
     fn normalizes_handles_and_channel_tabs() {
-        assert_eq!(normalize_channel_input("@CreatorName").unwrap(), "CreatorName");
+        assert_eq!(
+            normalize_channel_input("@CreatorName").unwrap(),
+            "CreatorName"
+        );
         assert_eq!(
             normalize_channel_input("https://www.youtube.com/@CreatorName/streams").unwrap(),
             "CreatorName"
@@ -331,14 +342,30 @@ mod tests {
     #[test]
     fn unseen_videos_are_chronological_and_exclude_the_marker() {
         let videos = vec![
-            Video { id: "old_video12".into(), title: "Old".into(), published: "1".into() },
-            Video { id: "middle_vid12".into(), title: "Middle".into(), published: "2".into() },
-            Video { id: "new_video12".into(), title: "New".into(), published: "3".into() },
+            Video {
+                id: "old_video12".into(),
+                title: "Old".into(),
+                published: "1".into(),
+            },
+            Video {
+                id: "middle_vid12".into(),
+                title: "Middle".into(),
+                published: "2".into(),
+            },
+            Video {
+                id: "new_video12".into(),
+                title: "New".into(),
+                published: "3".into(),
+            },
         ];
         let unseen = unseen_videos(&videos, "old_video12");
         assert_eq!(
-            unseen.iter().map(|video| video.id.as_str()).collect::<Vec<_>>(),
+            unseen
+                .iter()
+                .map(|video| video.id.as_str())
+                .collect::<Vec<_>>(),
             vec!["middle_vid12", "new_video12"]
         );
     }
 }
+

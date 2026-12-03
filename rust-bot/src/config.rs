@@ -41,7 +41,9 @@ impl Config {
                 seconds
             }
             Err(env::VarError::NotPresent) => 120,
-            Err(error) => return Err(error).context("Could not read YOUTUBE_POLL_INTERVAL_SECONDS"),
+            Err(error) => {
+                return Err(error).context("Could not read YOUTUBE_POLL_INTERVAL_SECONDS");
+            }
         };
 
         let dev_guild_id = match env::var("DEV_GUILD_ID") {
@@ -68,3 +70,4 @@ impl Config {
         })
     }
 }
+

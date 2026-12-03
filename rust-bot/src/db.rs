@@ -13,7 +13,10 @@ pub struct Subscription {
 }
 
 pub async fn connect(path: &Path) -> Result<SqlitePool> {
-    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         tokio::fs::create_dir_all(parent).await?;
     }
 
@@ -53,12 +56,11 @@ pub async fn add_subscription(
     last_video_id: Option<&str>,
 ) -> Result<bool> {
     let mut transaction = pool.begin().await?;
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM youtube_notifications WHERE guild_id = ?",
-    )
-    .bind(guild_id)
-    .fetch_one(&mut *transaction)
-    .await?;
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM youtube_notifications WHERE guild_id = ?")
+            .bind(guild_id)
+            .fetch_one(&mut *transaction)
+            .await?;
     if count >= 25 {
         transaction.rollback().await?;
         anyhow::bail!("A server can configure at most 25 YouTube alerts");
@@ -175,14 +177,28 @@ mod tests {
     async fn duplicate_alert_is_ignored_and_removal_is_guild_scoped() {
         let (pool, path) = temporary_database().await;
         assert!(
-            add_subscription(&pool, "guild-a", "channel-a", "UC-channel-123456", None, None)
-                .await
-                .unwrap()
+            add_subscription(
+                &pool,
+                "guild-a",
+                "channel-a",
+                "UC-channel-123456",
+                None,
+                None
+            )
+            .await
+            .unwrap()
         );
         assert!(
-            !add_subscription(&pool, "guild-a", "channel-b", "UC-channel-123456", None, None)
-                .await
-                .unwrap()
+            !add_subscription(
+                &pool,
+                "guild-a",
+                "channel-b",
+                "UC-channel-123456",
+                None,
+                None
+            )
+            .await
+            .unwrap()
         );
         assert!(find_for_guild(&pool, "guild-a", 1).await.unwrap().is_some());
         assert!(!remove_for_guild(&pool, "guild-b", 1).await.unwrap());
@@ -234,3 +250,4 @@ mod tests {
         let _ = fs::remove_file(path.with_extension("sqlite3-shm"));
     }
 }
+

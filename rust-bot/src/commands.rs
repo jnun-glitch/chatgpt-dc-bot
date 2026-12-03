@@ -1,6 +1,6 @@
 use anyhow::Result;
 use poise::serenity_prelude as serenity;
-use crate::{db, youtube::YoutubeChannel, Data};
+use crate::{Data, db, youtube::YoutubeChannel};
 
 pub type Error = anyhow::Error;
 pub type Context<'a> = poise::Context<'a, Data, Error>;
@@ -52,7 +52,10 @@ pub async fn youtube(
 }
 
 /// Configure YouTube upload alerts for this server.
-#[poise::command(slash_command, subcommands("youtube_add", "youtube_list", "youtube_remove", "youtube_test"))]
+#[poise::command(
+    slash_command,
+    subcommands("youtube_add", "youtube_list", "youtube_remove", "youtube_test")
+)]
 pub async fn notify(ctx: Context<'_>) -> Result<()> {
     ctx.say("Wähle eine YouTube-Alert-Unterfunktion.").await?;
     Ok(())
@@ -72,7 +75,8 @@ pub async fn youtube_add(
 ) -> Result<()> {
     ctx.defer_ephemeral().await?;
     let Some(guild_id) = ctx.guild_id() else {
-        ctx.say("Dieser Befehl funktioniert nur auf einem Server.").await?;
+        ctx.say("Dieser Befehl funktioniert nur auf einem Server.")
+            .await?;
         return Ok(());
     };
     let Some(channel) = ctx.guild_channel().await else {
@@ -151,7 +155,8 @@ pub async fn youtube_add(
 )]
 pub async fn youtube_list(ctx: Context<'_>) -> Result<()> {
     let Some(guild_id) = ctx.guild_id() else {
-        ctx.say("Dieser Befehl funktioniert nur auf einem Server.").await?;
+        ctx.say("Dieser Befehl funktioniert nur auf einem Server.")
+            .await?;
         return Ok(());
     };
     let subscriptions = db::list_for_guild(&ctx.data().db, &guild_id.to_string()).await?;
@@ -197,15 +202,12 @@ pub async fn youtube_remove(
     #[description = "Alert ID from /notify youtube_list"] subscription_id: i64,
 ) -> Result<()> {
     let Some(guild_id) = ctx.guild_id() else {
-        ctx.say("Dieser Befehl funktioniert nur auf einem Server.").await?;
+        ctx.say("Dieser Befehl funktioniert nur auf einem Server.")
+            .await?;
         return Ok(());
     };
-    let removed = db::remove_for_guild(
-        &ctx.data().db,
-        &guild_id.to_string(),
-        subscription_id,
-    )
-    .await?;
+    let removed =
+        db::remove_for_guild(&ctx.data().db, &guild_id.to_string(), subscription_id).await?;
     ctx.say(if removed {
         "YouTube-Alert entfernt."
     } else {
@@ -227,7 +229,8 @@ pub async fn youtube_test(
     #[description = "Alert ID from /notify youtube_list"] subscription_id: i64,
 ) -> Result<()> {
     let Some(guild_id) = ctx.guild_id() else {
-        ctx.say("Dieser Befehl funktioniert nur auf einem Server.").await?;
+        ctx.say("Dieser Befehl funktioniert nur auf einem Server.")
+            .await?;
         return Ok(());
     };
     let Some(subscription) =

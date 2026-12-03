@@ -79,9 +79,8 @@ async fn main() -> Result<()> {
                 let poll_data = data.clone();
                 let http = ctx.http.clone();
                 tokio::spawn(async move {
-                    let mut interval = tokio::time::interval(Duration::from_secs(
-                        poll_data.poll_interval_seconds,
-                    ));
+                    let mut interval =
+                        tokio::time::interval(Duration::from_secs(poll_data.poll_interval_seconds));
                     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     loop {
                         interval.tick().await;
@@ -95,13 +94,11 @@ async fn main() -> Result<()> {
         })
         .build();
 
-    let mut client = serenity::ClientBuilder::new(
-        token,
-        serenity::GatewayIntents::non_privileged(),
-    )
-    .framework(framework)
-    .await
-    .context("Could not create Discord client")?;
+    let mut client =
+        serenity::ClientBuilder::new(token, serenity::GatewayIntents::non_privileged())
+            .framework(framework)
+            .await
+            .context("Could not create Discord client")?;
     client.start().await.context("Discord connection stopped")?;
     Ok(())
 }
@@ -155,10 +152,7 @@ async fn poll_channel(
                 .title(video.title.chars().take(250).collect::<String>())
                 .url(format!("https://www.youtube.com/watch?v={}", video.id))
                 .description("Ein neuer Upload wurde veröffentlicht.")
-                .image(format!(
-                    "https://i.ytimg.com/vi/{}/hqdefault.jpg",
-                    video.id
-                ));
+                .image(format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", video.id));
             let message = serenity::CreateMessage::new().embed(embed);
             match serenity::ChannelId::new(channel_id)
                 .send_message(http.as_ref(), message)
@@ -180,3 +174,4 @@ async fn poll_channel(
     }
     Ok(())
 }
+
