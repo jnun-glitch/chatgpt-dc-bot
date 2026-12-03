@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::{Duration, Instant}};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context as _, Result, bail};
 use reqwest::{Client, Response, Url};
@@ -140,7 +143,11 @@ impl TwitchClient {
         let mut url = Url::parse("https://api.twitch.tv/helix/users")?;
         url.query_pairs_mut().append_pair("login", &login);
         let response: ListResponse<TwitchUser> = self.helix_get(url).await?;
-        response.data.into_iter().next().context("Twitch channel not found")
+        response
+            .data
+            .into_iter()
+            .next()
+            .context("Twitch channel not found")
     }
 
     pub async fn stream(&self, login: &str) -> Result<Option<TwitchStream>> {
@@ -189,7 +196,9 @@ pub fn normalize_login(input: &str) -> Result<String> {
             .path_segments()
             .context("Invalid Twitch channel URL")?
             .filter(|segment| !segment.is_empty());
-        let login = segments.next().context("Twitch channel is missing from URL")?;
+        let login = segments
+            .next()
+            .context("Twitch channel is missing from URL")?;
         if segments.next().is_some() {
             bail!("Use a channel profile URL without extra path segments");
         }

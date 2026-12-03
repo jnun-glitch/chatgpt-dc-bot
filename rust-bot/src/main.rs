@@ -183,10 +183,7 @@ async fn poll_twitch_channel(
     };
 
     for subscription in subscriptions {
-        if !twitch::should_notify(
-            subscription.last_stream_id.as_deref(),
-            &stream.id,
-        ) {
+        if !twitch::should_notify(subscription.last_stream_id.as_deref(), &stream.id) {
             continue;
         }
         let channel_id: u64 = subscription

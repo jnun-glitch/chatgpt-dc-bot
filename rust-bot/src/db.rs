@@ -380,9 +380,22 @@ mod tests {
         let listed = list_twitch_for_guild(&pool, "guild-a").await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].last_stream_id.as_deref(), Some("stream-1"));
-        assert!(find_twitch_for_guild(&pool, "guild-b", listed[0].id).await.unwrap().is_none());
-        assert!(!remove_twitch_for_guild(&pool, "guild-b", listed[0].id).await.unwrap());
-        assert!(remove_twitch_for_guild(&pool, "guild-a", listed[0].id).await.unwrap());
+        assert!(
+            find_twitch_for_guild(&pool, "guild-b", listed[0].id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !remove_twitch_for_guild(&pool, "guild-b", listed[0].id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            remove_twitch_for_guild(&pool, "guild-a", listed[0].id)
+                .await
+                .unwrap()
+        );
         pool.close().await;
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(path.with_extension("sqlite3-wal"));

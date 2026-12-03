@@ -34,13 +34,15 @@ pub async fn help(ctx: Context<'_>) -> Result<()> {
 
 /// Checks whether a Twitch channel is currently live.
 #[poise::command(slash_command, user_cooldown = 10, guild_cooldown = 5)]
-pub async fn twitch(ctx: Context<'_>, #[description = "Twitch channel name or profile URL"] channel: String) -> Result<()> {
+pub async fn twitch(
+    ctx: Context<'_>,
+    #[description = "Twitch channel name or profile URL"] channel: String,
+) -> Result<()> {
     ctx.defer_ephemeral().await?;
     let login = match twitch::normalize_login(&channel) {
         Ok(login) => login,
         Err(error) => {
-            ctx.say(format!("Ungültiger Twitch-Kanal: {error}"))
-                .await?;
+            ctx.say(format!("Ungültiger Twitch-Kanal: {error}")).await?;
             return Ok(());
         }
     };
@@ -61,7 +63,10 @@ pub async fn twitch(ctx: Context<'_>, #[description = "Twitch channel name or pr
         Ok(None) => {
             let user = ctx.data().twitch.user(&login).await;
             match user {
-                Ok(user) => ctx.say(format!("`{}` ist gerade offline.", user.display_name)).await?,
+                Ok(user) => {
+                    ctx.say(format!("`{}` ist gerade offline.", user.display_name))
+                        .await?
+                }
                 Err(error) => {
                     tracing::warn!(error = %error, "Twitch channel lookup failed");
                     ctx.say("Twitch-Kanal nicht gefunden oder gerade nicht erreichbar.")
@@ -342,7 +347,10 @@ pub async fn twitch_add(
             .await?;
         return Ok(());
     };
-    if !matches!(channel.kind, serenity::ChannelType::Text | serenity::ChannelType::News) {
+    if !matches!(
+        channel.kind,
+        serenity::ChannelType::Text | serenity::ChannelType::News
+    ) {
         ctx.say("Twitch-Alerts können nur in normalen Text- oder Ankündigungskanälen eingerichtet werden.")
             .await?;
         return Ok(());
@@ -355,8 +363,7 @@ pub async fn twitch_add(
     let login = match twitch::normalize_login(&creator) {
         Ok(login) => login,
         Err(error) => {
-            ctx.say(format!("Ungültiger Twitch-Kanal: {error}"))
-                .await?;
+            ctx.say(format!("Ungültiger Twitch-Kanal: {error}")).await?;
             return Ok(());
         }
     };
@@ -385,8 +392,10 @@ pub async fn twitch_add(
     .await
     {
         Ok(true) => {
-            ctx.say(format!("Twitch-Live-Alert für `{login}` in diesem Kanal eingerichtet."))
-                .await?;
+            ctx.say(format!(
+                "Twitch-Live-Alert für `{login}` in diesem Kanal eingerichtet."
+            ))
+            .await?;
         }
         Ok(false) => {
             ctx.say("Für diesen Twitch-Kanal gibt es auf diesem Server bereits einen Alert.")
@@ -422,7 +431,12 @@ pub async fn twitch_list(ctx: Context<'_>) -> Result<()> {
     }
     let lines = subscriptions
         .iter()
-        .map(|subscription| format!("`{}` · `{}` → <#{}>", subscription.id, subscription.twitch_login, subscription.channel_id))
+        .map(|subscription| {
+            format!(
+                "`{}` · `{}` → <#{}>",
+                subscription.id, subscription.twitch_login, subscription.channel_id
+            )
+        })
         .collect::<Vec<_>>();
     ctx.send(
         poise::CreateReply::default()
@@ -449,9 +463,14 @@ pub async fn twitch_remove(
             .await?;
         return Ok(());
     };
-    let removed = db::remove_twitch_for_guild(&ctx.data().db, &guild_id.to_string(), subscription_id).await?;
-    ctx.say(if removed { "Twitch-Alert entfernt." } else { "Alert nicht gefunden." })
-        .await?;
+    let removed =
+        db::remove_twitch_for_guild(&ctx.data().db, &guild_id.to_string(), subscription_id).await?;
+    ctx.say(if removed {
+        "Twitch-Alert entfernt."
+    } else {
+        "Alert nicht gefunden."
+    })
+    .await?;
     Ok(())
 }
 
@@ -471,7 +490,9 @@ pub async fn twitch_test(
             .await?;
         return Ok(());
     };
-    let Some(subscription) = db::find_twitch_for_guild(&ctx.data().db, &guild_id.to_string(), subscription_id).await? else {
+    let Some(subscription) =
+        db::find_twitch_for_guild(&ctx.data().db, &guild_id.to_string(), subscription_id).await?
+    else {
         ctx.say("Alert nicht gefunden.").await?;
         return Ok(());
     };
@@ -484,9 +505,15 @@ pub async fn twitch_test(
         viewer_count: 42,
         thumbnail_url: String::new(),
     };
-    let message = serenity::CreateMessage::new().embed(twitch::make_embed(&sample, &subscription.twitch_login));
-    match serenity::ChannelId::new(channel_id).send_message(ctx, message).await {
-        Ok(_) => { ctx.say("Test-Alert gesendet.").await?; }
+    let message = serenity::CreateMessage::new()
+        .embed(twitch::make_embed(&sample, &subscription.twitch_login));
+    match serenity::ChannelId::new(channel_id)
+        .send_message(ctx, message)
+        .await
+    {
+        Ok(_) => {
+            ctx.say("Test-Alert gesendet.").await?;
+        }
         Err(_) => {
             ctx.say("Test-Alert fehlgeschlagen. Prüfe die Kanalrechte des Bots.")
                 .await?;
