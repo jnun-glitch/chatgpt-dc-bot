@@ -159,7 +159,11 @@ pub async fn unban(
     Ok(())
 }
 
-fn audit_reason(reason: Option<&str>, moderator_name: &str, moderator_id: serenity::UserId) -> String {
+fn audit_reason(
+    reason: Option<&str>,
+    moderator_name: &str,
+    moderator_id: serenity::UserId,
+) -> String {
     let reason = reason
         .unwrap_or_default()
         .split_whitespace()
