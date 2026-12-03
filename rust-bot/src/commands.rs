@@ -67,7 +67,7 @@ pub async fn notify(ctx: Context<'_>) -> Result<()> {
     guild_only,
     required_permissions = "MANAGE_GUILD",
     default_member_permissions = "MANAGE_GUILD",
-    required_bot_permissions = "VIEW_CHANNEL, SEND_MESSAGES, EMBED_LINKS"
+    required_bot_permissions = "VIEW_CHANNEL | SEND_MESSAGES | EMBED_LINKS"
 )]
 pub async fn youtube_add(
     ctx: Context<'_>,
@@ -250,10 +250,12 @@ pub async fn youtube_test(
         .send_message(ctx, message)
         .await
     {
-        Ok(_) => ctx.say("Test-Alert gesendet.").await?,
+        Ok(_) => {
+            ctx.say("Test-Alert gesendet.").await?;
+        }
         Err(_) => {
             ctx.say("Test-Alert fehlgeschlagen. Prüfe die Kanalrechte des Bots.")
-                .await?
+                .await?;
         }
     }
     Ok(())
