@@ -62,10 +62,31 @@ def normalize_account(provider: str, account: str) -> str:
     if not value:
         raise ValueError("Creator darf nicht leer sein")
     if provider == "youtube":
-        match = re.search(r"/channel/(UC[a-zA-Z0-9_-]+)", value)
-        if match:
-            return match.group(1)
-        return value.rstrip("/").split("/")[-1].lstrip("@")
+        if re.fullmatch(r"UC[a-zA-Z0-9_-]{20,}", value):
+            return value
+        if value.startswith("@") and re.fullmatch(r"@[A-Za-z0-9._-]{1,100}", value):
+            return value[1:]
+
+        candidate = value if re.match(r"^https?://", value, re.IGNORECASE) else f"https://{value}"
+        parsed = urllib.parse.urlparse(candidate)
+        if parsed.netloc:
+            host = (parsed.hostname or "").lower().rstrip(".")
+            if host not in PROVIDER_HOSTS["youtube"] or host == "youtu.be":
+                raise ValueError("Bitte einen YouTube-Kanal-Link statt eines Video-Links verwenden")
+            parts = [urllib.parse.unquote(part) for part in parsed.path.split("/") if part]
+            if not parts:
+                raise ValueError("Kein YouTube-Kanal im Link gefunden")
+            if parts[0] == "channel" and len(parts) > 1:
+                if re.fullmatch(r"UC[a-zA-Z0-9_-]{20,}", parts[1]):
+                    return parts[1]
+                raise ValueError("Ungültige YouTube-Kanal-ID")
+            if parts[0].startswith("@") and re.fullmatch(r"@[A-Za-z0-9._-]{1,100}", parts[0]):
+                return parts[0][1:]
+            raise ValueError("YouTube-Link muss auf einen Kanal-Handle oder eine Kanal-ID zeigen")
+
+        if re.fullmatch(r"[A-Za-z0-9._-]{1,100}", value):
+            return value
+        raise ValueError("Ungültiger YouTube-Kanal oder Handle")
     if provider in {"twitch", "x"}:
         return value.rstrip("/").split("/")[-1].split("?")[0].lstrip("@").lower()
     raise ValueError("Unbekannter Provider")

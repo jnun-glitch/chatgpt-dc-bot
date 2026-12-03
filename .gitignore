@@ -19,3 +19,7 @@ __pycache__/
 .pytest_cache/
 .venv/
 venv/
+
+# Rust
+/rust-bot/target/
+
