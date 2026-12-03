@@ -12,6 +12,14 @@ pub struct Subscription {
     pub last_video_id: Option<String>,
 }
 
+#[derive(Clone, Debug, FromRow)]
+pub struct TwitchSubscription {
+    pub id: i64,
+    pub channel_id: String,
+    pub twitch_login: String,
+    pub last_stream_id: Option<String>,
+}
+
 pub async fn connect(path: &Path) -> Result<SqlitePool> {
     if let Some(parent) = path
         .parent()
@@ -44,7 +52,113 @@ pub async fn connect(path: &Path) -> Result<SqlitePool> {
     )
     .execute(&pool)
     .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS twitch_notifications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id TEXT NOT NULL,
+            channel_id TEXT NOT NULL,
+            twitch_login TEXT NOT NULL,
+            last_stream_id TEXT,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE (guild_id, twitch_login)
+        )",
+    )
+    .execute(&pool)
+    .await?;
     Ok(pool)
+}
+
+pub async fn add_twitch_subscription(
+    pool: &SqlitePool,
+    guild_id: &str,
+    channel_id: &str,
+    twitch_login: &str,
+    last_stream_id: Option<&str>,
+) -> Result<bool> {
+    let mut transaction = pool.begin().await?;
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM twitch_notifications WHERE guild_id = ?")
+            .bind(guild_id)
+            .fetch_one(&mut *transaction)
+            .await?;
+    if count >= 25 {
+        transaction.rollback().await?;
+        anyhow::bail!("A server can configure at most 25 Twitch alerts");
+    }
+
+    let result = sqlx::query(
+        "INSERT INTO twitch_notifications
+            (guild_id, channel_id, twitch_login, last_stream_id)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT (guild_id, twitch_login) DO NOTHING",
+    )
+    .bind(guild_id)
+    .bind(channel_id)
+    .bind(twitch_login)
+    .bind(last_stream_id)
+    .execute(&mut *transaction)
+    .await?;
+    transaction.commit().await?;
+    Ok(result.rows_affected() == 1)
+}
+
+pub async fn list_twitch_for_guild(
+    pool: &SqlitePool,
+    guild_id: &str,
+) -> Result<Vec<TwitchSubscription>> {
+    Ok(sqlx::query_as::<_, TwitchSubscription>(
+        "SELECT id, channel_id, twitch_login, last_stream_id
+         FROM twitch_notifications WHERE guild_id = ? ORDER BY id LIMIT 25",
+    )
+    .bind(guild_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn find_twitch_for_guild(
+    pool: &SqlitePool,
+    guild_id: &str,
+    id: i64,
+) -> Result<Option<TwitchSubscription>> {
+    Ok(sqlx::query_as::<_, TwitchSubscription>(
+        "SELECT id, channel_id, twitch_login, last_stream_id
+         FROM twitch_notifications WHERE guild_id = ? AND id = ?",
+    )
+    .bind(guild_id)
+    .bind(id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+pub async fn remove_twitch_for_guild(pool: &SqlitePool, guild_id: &str, id: i64) -> Result<bool> {
+    let result = sqlx::query("DELETE FROM twitch_notifications WHERE guild_id = ? AND id = ?")
+        .bind(guild_id)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+pub async fn enabled_twitch_subscriptions(pool: &SqlitePool) -> Result<Vec<TwitchSubscription>> {
+    Ok(sqlx::query_as::<_, TwitchSubscription>(
+        "SELECT id, channel_id, twitch_login, last_stream_id
+         FROM twitch_notifications ORDER BY twitch_login, id",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn update_twitch_marker(
+    pool: &SqlitePool,
+    subscription_id: i64,
+    stream_id: Option<&str>,
+) -> Result<()> {
+    sqlx::query("UPDATE twitch_notifications SET last_stream_id = ? WHERE id = ?")
+        .bind(stream_id)
+        .bind(subscription_id)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 pub async fn add_subscription(
@@ -244,6 +358,31 @@ mod tests {
             .await
             .unwrap()
         );
+        pool.close().await;
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("sqlite3-wal"));
+        let _ = fs::remove_file(path.with_extension("sqlite3-shm"));
+    }
+
+    #[tokio::test]
+    async fn twitch_alerts_are_unique_and_guild_scoped() {
+        let (pool, path) = temporary_database().await;
+        assert!(
+            add_twitch_subscription(&pool, "guild-a", "channel-a", "creator", Some("stream-1"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !add_twitch_subscription(&pool, "guild-a", "channel-b", "creator", None)
+                .await
+                .unwrap()
+        );
+        let listed = list_twitch_for_guild(&pool, "guild-a").await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].last_stream_id.as_deref(), Some("stream-1"));
+        assert!(find_twitch_for_guild(&pool, "guild-b", listed[0].id).await.unwrap().is_none());
+        assert!(!remove_twitch_for_guild(&pool, "guild-b", listed[0].id).await.unwrap());
+        assert!(remove_twitch_for_guild(&pool, "guild-a", listed[0].id).await.unwrap());
         pool.close().await;
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(path.with_extension("sqlite3-wal"));

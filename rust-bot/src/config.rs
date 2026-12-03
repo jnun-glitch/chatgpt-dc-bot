@@ -6,6 +6,8 @@ use anyhow::{Context as _, Result, bail};
 pub struct Config {
     pub discord_token: String,
     pub youtube_api_key: Option<String>,
+    pub twitch_client_id: Option<String>,
+    pub twitch_client_secret: Option<String>,
     pub database_path: PathBuf,
     pub poll_interval_seconds: u64,
     pub dev_guild_id: Option<u64>,
@@ -25,6 +27,18 @@ impl Config {
             .ok()
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty());
+
+        let twitch_client_id = env::var("TWITCH_CLIENT_ID")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        let twitch_client_secret = env::var("TWITCH_CLIENT_SECRET")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        if twitch_client_id.is_some() != twitch_client_secret.is_some() {
+            bail!("TWITCH_CLIENT_ID and TWITCH_CLIENT_SECRET must be set together");
+        }
 
         let database_path = env::var_os("DATABASE_PATH")
             .map(PathBuf::from)
@@ -64,6 +78,8 @@ impl Config {
         Ok(Self {
             discord_token,
             youtube_api_key,
+            twitch_client_id,
+            twitch_client_secret,
             database_path,
             poll_interval_seconds,
             dev_guild_id,

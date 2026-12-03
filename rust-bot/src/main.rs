@@ -1,6 +1,7 @@
 mod commands;
 mod config;
 mod db;
+mod twitch;
 mod youtube;
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -17,6 +18,7 @@ use crate::{config::Config, youtube::YoutubeClient};
 pub struct Data {
     db: SqlitePool,
     youtube: YoutubeClient,
+    twitch: twitch::TwitchClient,
     poll_interval_seconds: u64,
 }
 
@@ -34,9 +36,14 @@ async fn main() -> Result<()> {
         .await
         .context("Could not initialize SQLite database")?;
     let youtube = YoutubeClient::new(config.youtube_api_key.clone())?;
+    let twitch = twitch::TwitchClient::new(
+        config.twitch_client_id.clone(),
+        config.twitch_client_secret.clone(),
+    )?;
     let data = Data {
         db: pool,
         youtube,
+        twitch,
         poll_interval_seconds: config.poll_interval_seconds,
     };
     let token = config.discord_token;
@@ -48,6 +55,7 @@ async fn main() -> Result<()> {
                 commands::ping(),
                 commands::help(),
                 commands::youtube(),
+                commands::twitch(),
                 commands::notify(),
             ],
             on_error: |error| {
@@ -123,6 +131,83 @@ async fn poll_once(http: Arc<serenity::Http>, data: Data) -> Result<()> {
     while let Some(result) = pending.next().await {
         if let Err(error) = result {
             tracing::warn!(error = %error, "A YouTube alert channel could not be polled");
+        }
+    }
+    if data.twitch.is_configured()
+        && let Err(error) = poll_twitch_once(http, data).await
+    {
+        tracing::error!(error = %error, "Twitch alert poll failed");
+    }
+    Ok(())
+}
+
+async fn poll_twitch_once(http: Arc<serenity::Http>, data: Data) -> Result<()> {
+    let subscriptions = db::enabled_twitch_subscriptions(&data.db).await?;
+    let mut grouped = BTreeMap::<String, Vec<db::TwitchSubscription>>::new();
+    for subscription in subscriptions {
+        grouped
+            .entry(subscription.twitch_login.clone())
+            .or_default()
+            .push(subscription);
+    }
+
+    let mut pending = stream::iter(grouped)
+        .map(|(login, subscriptions)| {
+            let data = data.clone();
+            let http = http.clone();
+            async move { poll_twitch_channel(http, data, login, subscriptions).await }
+        })
+        .buffer_unordered(5);
+    while let Some(result) = pending.next().await {
+        if let Err(error) = result {
+            tracing::warn!(error = %error, "A Twitch alert channel could not be polled");
+        }
+    }
+    Ok(())
+}
+
+async fn poll_twitch_channel(
+    http: Arc<serenity::Http>,
+    data: Data,
+    login: String,
+    subscriptions: Vec<db::TwitchSubscription>,
+) -> Result<()> {
+    let stream = data.twitch.stream(&login).await?;
+    let Some(stream) = stream else {
+        for subscription in subscriptions {
+            if subscription.last_stream_id.is_some() {
+                db::update_twitch_marker(&data.db, subscription.id, None).await?;
+            }
+        }
+        return Ok(());
+    };
+
+    for subscription in subscriptions {
+        if !twitch::should_notify(
+            subscription.last_stream_id.as_deref(),
+            &stream.id,
+        ) {
+            continue;
+        }
+        let channel_id: u64 = subscription
+            .channel_id
+            .parse()
+            .context("Stored Discord channel ID is invalid")?;
+        let message = serenity::CreateMessage::new().embed(twitch::make_embed(&stream, &login));
+        match serenity::ChannelId::new(channel_id)
+            .send_message(http.as_ref(), message)
+            .await
+        {
+            Ok(_) => {
+                db::update_twitch_marker(&data.db, subscription.id, Some(&stream.id)).await?;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    subscription_id = subscription.id,
+                    error = %error,
+                    "Twitch alert could not be sent; its stream marker was not advanced"
+                );
+            }
         }
     }
     Ok(())
