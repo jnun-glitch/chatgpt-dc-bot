@@ -68,7 +68,7 @@ pub async fn twitch(
                         "`{}` ist gerade offline.",
                         neutralize_mentions(&user.display_name)
                     ))
-                        .await?;
+                    .await?;
                 }
                 Err(error) => {
                     tracing::warn!(error = %error, "Twitch channel lookup failed");
@@ -550,3 +550,4 @@ fn format_channel(channel: &YoutubeChannel) -> String {
 fn neutralize_mentions(value: &str) -> String {
     value.replace('@', "@\u{200b}").chars().take(500).collect()
 }
+
