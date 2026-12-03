@@ -41,7 +41,11 @@ pub async fn kick(
         return Ok(());
     }
 
-    let reason = audit_reason(reason.as_deref(), ctx.author().name.as_str(), ctx.author().id);
+    let reason = audit_reason(
+        reason.as_deref(),
+        ctx.author().name.as_str(),
+        ctx.author().id,
+    );
     match guild_id
         .kick_with_reason(ctx.http(), member.id, &reason)
         .await
@@ -97,7 +101,11 @@ pub async fn ban(
         return Ok(());
     }
 
-    let reason = audit_reason(reason.as_deref(), ctx.author().name.as_str(), ctx.author().id);
+    let reason = audit_reason(
+        reason.as_deref(),
+        ctx.author().name.as_str(),
+        ctx.author().id,
+    );
     match guild_id
         .ban_with_reason(ctx.http(), member.id, 0, &reason)
         .await
@@ -140,7 +148,11 @@ pub async fn unban(
             .await?;
         return Ok(());
     };
-    let reason = audit_reason(reason.as_deref(), ctx.author().name.as_str(), ctx.author().id);
+    let reason = audit_reason(
+        reason.as_deref(),
+        ctx.author().name.as_str(),
+        ctx.author().id,
+    );
     match ctx
         .http()
         .remove_ban(guild_id, user_id, Some(&reason))
