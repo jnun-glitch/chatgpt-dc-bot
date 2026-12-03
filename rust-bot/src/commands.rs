@@ -1,6 +1,6 @@
+use crate::{Data, db, youtube::YoutubeChannel};
 use anyhow::Result;
 use poise::serenity_prelude as serenity;
-use crate::{Data, db, youtube::YoutubeChannel};
 
 pub type Error = anyhow::Error;
 pub type Context<'a> = poise::Context<'a, Data, Error>;
