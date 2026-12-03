@@ -121,16 +121,18 @@ async fn poll_once(http: Arc<serenity::Http>, data: Data) -> Result<()> {
             .push(subscription);
     }
 
-    let mut pending = stream::iter(grouped)
-        .map(|(channel_id, subscriptions)| {
-            let data = data.clone();
-            let http = http.clone();
-            async move { poll_channel(http, data, channel_id, subscriptions).await }
-        })
-        .buffer_unordered(5);
-    while let Some(result) = pending.next().await {
-        if let Err(error) = result {
-            tracing::warn!(error = %error, "A YouTube alert channel could not be polled");
+    {
+        let mut pending = stream::iter(grouped)
+            .map(|(channel_id, subscriptions)| {
+                let data = data.clone();
+                let http = http.clone();
+                async move { poll_channel(http, data, channel_id, subscriptions).await }
+            })
+            .buffer_unordered(5);
+        while let Some(result) = pending.next().await {
+            if let Err(error) = result {
+                tracing::warn!(error = %error, "A YouTube alert channel could not be polled");
+            }
         }
     }
     if data.twitch.is_configured()

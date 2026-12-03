@@ -50,7 +50,6 @@ struct TokenResponse {
 
 #[derive(Deserialize)]
 struct ListResponse<T> {
-    #[serde(default)]
     data: Vec<T>,
 }
 
@@ -93,14 +92,19 @@ impl TwitchClient {
             }
         }
 
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("client_id", client_id)
+            .append_pair("client_secret", client_secret)
+            .append_pair("grant_type", "client_credentials")
+            .finish();
         let response = self
             .http
             .post("https://id.twitch.tv/oauth2/token")
-            .form(&[
-                ("client_id", client_id),
-                ("client_secret", client_secret),
-                ("grant_type", "client_credentials"),
-            ])
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(body)
             .send()
             .await?
             .error_for_status()

@@ -65,7 +65,7 @@ pub async fn twitch(
             match user {
                 Ok(user) => {
                     ctx.say(format!("`{}` ist gerade offline.", user.display_name))
-                        .await?
+                        .await?;
                 }
                 Err(error) => {
                     tracing::warn!(error = %error, "Twitch channel lookup failed");
