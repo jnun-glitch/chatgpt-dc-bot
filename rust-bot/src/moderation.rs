@@ -198,8 +198,14 @@ mod tests {
     #[test]
     fn parses_user_ids_and_user_mentions() {
         assert_eq!(parse_user_id("123456"), Some(serenity::UserId::new(123456)));
-        assert_eq!(parse_user_id("<@123456>"), Some(serenity::UserId::new(123456)));
-        assert_eq!(parse_user_id("<@!123456>"), Some(serenity::UserId::new(123456)));
+        assert_eq!(
+            parse_user_id("<@123456>"),
+            Some(serenity::UserId::new(123456))
+        );
+        assert_eq!(
+            parse_user_id("<@!123456>"),
+            Some(serenity::UserId::new(123456))
+        );
     }
 
     #[test]
